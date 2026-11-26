@@ -1,0 +1,6 @@
+/.env
+/vendor/
+/config/*.key
+/config/scratch/
+/storage/comprobantes/*.pdf
+/storage/logs/*.log

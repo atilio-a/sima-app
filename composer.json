@@ -1,0 +1,13 @@
+{
+    "name": "sima/gestion-app",
+    "description": "SIMA Gestion Modular - RBAC, WhatsApp Cloud API y Facturacion ARCA",
+    "type": "project",
+    "require": {
+        "php": ">=7.4"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "app/"
+        }
+    }
+}
