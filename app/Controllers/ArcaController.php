@@ -404,7 +404,20 @@ class ArcaController
     public function config()
     {
         $ambiente = ConfigService::get('ambiente', 'homologacion');
-        $emisor = ConfigService::getDefaultEmisor($ambiente);
+        $emisores = ConfigService::getAllEmisores();
+        $selectedEmisorId = isset($_GET['emisor_id']) ? (int)$_GET['emisor_id'] : null;
+
+        if ($selectedEmisorId === 0) {
+            $emisor = null;
+        } elseif ($selectedEmisorId !== null && $selectedEmisorId > 0) {
+            $emisor = ConfigService::getEmisorById($selectedEmisorId);
+        } else {
+            $emisor = ConfigService::getDefaultEmisor($ambiente);
+            if (!$emisor && !empty($emisores)) {
+                $emisor = $emisores[0];
+            }
+        }
+
         $puntosVenta = $emisor ? ConfigService::getPuntosVenta((int)$emisor['id'], false) : array();
         $certificado = $emisor ? ConfigService::getCertificado((int)$emisor['id'], $ambiente) : null;
         $alicuotas = ConfigService::getParametrosByTipo('alicuota_iva');
@@ -421,7 +434,7 @@ class ArcaController
             'config'      => ConfigService::getAllForUI(),
             'ambiente'    => $ambiente,
             'emisor'      => $emisor,
-            'emisores'    => ConfigService::getAllEmisores(),
+            'emisores'    => $emisores,
             'puntosVenta' => $puntosVenta,
             'certificado' => $certificado,
             'categorias'  => ConfigService::getCategoriasEstudio(false),
@@ -462,21 +475,25 @@ class ArcaController
         if ($razon === '') {
             View::json(array('ok' => false, 'error' => 'La Razón Social es obligatoria.'));
         }
-        $id = ConfigService::saveEmisor(array(
-            'id'                 => !empty($_POST['emisor_id']) ? (int)$_POST['emisor_id'] : 0,
-            'cuit'               => $cuit,
-            'razon_social'       => $razon,
-            'nombre_fantasia'    => isset($_POST['nombre_fantasia']) ? trim((string)$_POST['nombre_fantasia']) : '',
-            'domicilio'          => isset($_POST['domicilio']) ? trim((string)$_POST['domicilio']) : '',
-            'condicion_iva'      => isset($_POST['condicion_iva']) ? trim((string)$_POST['condicion_iva']) : 'responsable_inscripto',
-            'ingresos_brutos'    => isset($_POST['ingresos_brutos']) ? trim((string)$_POST['ingresos_brutos']) : '',
-            'inicio_actividades' => isset($_POST['inicio_actividades']) ? trim((string)$_POST['inicio_actividades']) : null,
-            'ambiente'           => isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : 'homologacion',
-            'es_default'         => !empty($_POST['es_default']) ? 1 : 0,
-            'activo'             => isset($_POST['activo']) ? (int)$_POST['activo'] : 1,
-        ));
-        Audit::log('arca.emisor.save', 'arca_emisores', $id, 'Emisor fiscal guardado: ' . $razon);
-        View::json(array('ok' => true, 'message' => 'Emisor guardado correctamente.', 'emisor_id' => $id));
+        try {
+            $id = ConfigService::saveEmisor(array(
+                'id'                 => !empty($_POST['emisor_id']) ? (int)$_POST['emisor_id'] : 0,
+                'cuit'               => $cuit,
+                'razon_social'       => $razon,
+                'nombre_fantasia'    => isset($_POST['nombre_fantasia']) ? trim((string)$_POST['nombre_fantasia']) : '',
+                'domicilio'          => isset($_POST['domicilio']) ? trim((string)$_POST['domicilio']) : '',
+                'condicion_iva'      => isset($_POST['condicion_iva']) ? trim((string)$_POST['condicion_iva']) : 'responsable_inscripto',
+                'ingresos_brutos'    => isset($_POST['ingresos_brutos']) ? trim((string)$_POST['ingresos_brutos']) : '',
+                'inicio_actividades' => isset($_POST['inicio_actividades']) ? trim((string)$_POST['inicio_actividades']) : null,
+                'ambiente'           => isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : 'homologacion',
+                'es_default'         => !empty($_POST['es_default']) ? 1 : 0,
+                'activo'             => isset($_POST['activo']) ? (int)$_POST['activo'] : 1,
+            ));
+            Audit::log('arca.emisor.save', 'arca_emisores', $id, 'Emisor fiscal guardado: ' . $razon);
+            View::json(array('ok' => true, 'message' => 'Emisor guardado correctamente.', 'emisor_id' => $id));
+        } catch (\Throwable $e) {
+            View::json(array('ok' => false, 'error' => 'No se pudo guardar el emisor: ' . $e->getMessage()));
+        }
     }
 
     public function generateCsr()

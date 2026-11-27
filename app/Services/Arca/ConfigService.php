@@ -95,10 +95,26 @@ class ConfigService
         if ($ambiente === null) {
             $ambiente = self::get('ambiente', 'homologacion');
         }
-        return Database::fetchOne(
+        $emisor = Database::fetchOne(
             'SELECT * FROM arca_emisores WHERE ambiente = ? AND activo = 1 ORDER BY es_default DESC, id ASC LIMIT 1',
             array($ambiente)
         );
+        if (!$emisor) {
+            // uq_emisor_cuit permite un único registro por CUIT: si existe un emisor activo en otro ambiente, reutilizarlo como respaldo
+            $emisor = Database::fetchOne(
+                'SELECT * FROM arca_emisores WHERE activo = 1 ORDER BY es_default DESC, id ASC LIMIT 1'
+            );
+        }
+        return $emisor;
+    }
+
+    public static function getEmisorByCuit($cuit)
+    {
+        $clean = preg_replace('/[^0-9]/', '', (string)$cuit);
+        if ($clean === '') {
+            return null;
+        }
+        return Database::fetchOne('SELECT * FROM arca_emisores WHERE cuit = ? LIMIT 1', array($clean));
     }
 
     public static function getAllEmisores($ambiente = null)
@@ -112,6 +128,13 @@ class ConfigService
     public static function saveEmisor(array $data)
     {
         $id = !empty($data['id']) ? (int)$data['id'] : 0;
+        if ($id === 0 && !empty($data['cuit'])) {
+            $existing = self::getEmisorByCuit($data['cuit']);
+            if ($existing) {
+                $id = (int)$existing['id'];
+            }
+        }
+
         $esDefault = !empty($data['es_default']) ? 1 : 0;
         if ($esDefault === 1) {
             Database::execute('UPDATE arca_emisores SET es_default = 0 WHERE ambiente = ? AND id != ?', array($data['ambiente'], $id));
@@ -170,6 +193,27 @@ class ConfigService
         );
     }
 
+    private static function resolveOpenSslConfig()
+    {
+        $envConf = getenv('OPENSSL_CONF');
+        if ($envConf && file_exists($envConf)) {
+            return $envConf;
+        }
+        $phpDir = str_replace('\\', '/', dirname(PHP_BINARY));
+        $candidates = array(
+            $phpDir . '/extras/ssl/openssl.cnf',
+            dirname($phpDir) . '/apache/conf/openssl.cnf',
+            'C:/xampp/php/extras/ssl/openssl.cnf',
+            'C:/xampp/apache/conf/openssl.cnf',
+        );
+        foreach ($candidates as $path) {
+            if (file_exists($path)) {
+                return $path;
+            }
+        }
+        return null;
+    }
+
     public static function generateCsr(array $emisor, $ambiente)
     {
         $dn = array(
@@ -180,19 +224,27 @@ class ConfigService
             'commonName'          => !empty($emisor['razon_social']) ? $emisor['razon_social'] : 'SIMA',
             'serialNumber'        => 'CUIT ' . preg_replace('/[^0-9]/', '', $emisor['cuit']),
         );
-        $resKey = openssl_pkey_new(array(
+        $sslConfig = self::resolveOpenSslConfig();
+        $pkeyOpts = array(
             'digest_alg'       => 'sha256',
             'private_key_bits' => 2048,
             'private_key_type' => OPENSSL_KEYTYPE_RSA,
-        ));
+        );
+        $csrOpts = array('digest_alg' => 'sha256');
+        if ($sslConfig !== null) {
+            $pkeyOpts['config'] = $sslConfig;
+            $csrOpts['config'] = $sslConfig;
+        }
+
+        $resKey = openssl_pkey_new($pkeyOpts);
         if (!$resKey) {
             throw new \Exception('Error OpenSSL al generar clave privada: ' . openssl_error_string());
         }
         $privKeyPem = '';
-        if (!openssl_pkey_export($resKey, $privKeyPem)) {
+        if (!openssl_pkey_export($resKey, $privKeyPem, null, $pkeyOpts)) {
             throw new \Exception('Error al exportar clave privada: ' . openssl_error_string());
         }
-        $resCsr = openssl_csr_new($dn, $resKey, array('digest_alg' => 'sha256'));
+        $resCsr = openssl_csr_new($dn, $resKey, $csrOpts);
         if (!$resCsr) {
             throw new \Exception('Error al generar CSR: ' . openssl_error_string());
         }

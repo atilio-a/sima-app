@@ -23,6 +23,24 @@ use App\Core\View;
             <div class="row">
                 <div class="col-md-6">
                     <h4>Datos del Emisor Fiscal</h4>
+                    <?php if (!empty($emisores)): ?>
+                        <div class="form-group" style="margin-bottom:12px;">
+                            <label class="control-label">Emisor guardado</label>
+                            <select id="selectEmisorExistente" class="form-control input-sm">
+                                <?php foreach ($emisores as $emItem): ?>
+                                    <option value="<?php echo (int)$emItem['id']; ?>" <?php echo ($emisor && (int)$emisor['id'] === (int)$emItem['id']) ? 'selected' : ''; ?>>
+                                        <?php echo View::e($emItem['razon_social'] . ' - CUIT ' . $emItem['cuit'] . ' (' . strtoupper($emItem['ambiente']) . ((int)$emItem['activo'] !== 1 ? ', inactivo' : '') . ')'); ?>
+                                    </option>
+                                <?php endforeach; ?>
+                                <option value="0" <?php echo !$emisor ? 'selected' : ''; ?>>+ Cargar nuevo emisor</option>
+                            </select>
+                        </div>
+                    <?php endif; ?>
+                    <?php if ($emisor && $emisor['ambiente'] !== $ambiente): ?>
+                        <div class="alert alert-info" style="padding:8px 12px;margin-bottom:12px;">
+                            Este emisor figuraba en <b><?php echo strtoupper(View::e($emisor['ambiente'])); ?></b>. Podés editar sus datos y generar/cargar el certificado para <b><?php echo strtoupper(View::e($ambiente)); ?></b> normalmente.
+                        </div>
+                    <?php endif; ?>
                     <form id="formEmisor" class="form-horizontal">
                         <input type="hidden" name="emisor_id" id="emisor_id" value="<?php echo $emisor ? (int)$emisor['id'] : 0; ?>">
                         <div class="form-group">
@@ -57,7 +75,7 @@ use App\Core\View;
                 </div>
 
                 <div class="col-md-6">
-                    <h4>Certificado Digital X.509</h4>
+                    <h4>Certificado Digital X.509 <small class="text-muted">(<?php echo View::e(ucfirst($ambiente)); ?>)</small></h4>
                     <?php if ($certificado && !empty($certificado['certificado_pem'])): ?>
                         <div class="alert alert-success">
                             <b>Certificado activo</b><br>
@@ -72,8 +90,8 @@ use App\Core\View;
                     <textarea id="csr_output" class="form-control input-sm" rows="4" style="margin-top:8px;" readonly placeholder="El CSR generado aparecerá aquí para subirlo al portal de ARCA..."><?php echo $certificado ? View::e($certificado['csr_pem']) : ''; ?></textarea>
                     <hr>
                     <form id="formUploadCert" enctype="multipart/form-data">
-                        <input type="hidden" name="emisor_id" value="<?php echo $emisor ? (int)$emisor['id'] : 0; ?>">
-                        <input type="hidden" name="ambiente" value="<?php echo View::e($ambiente); ?>">
+                        <input type="hidden" name="emisor_id" id="cert_emisor_id" value="<?php echo $emisor ? (int)$emisor['id'] : 0; ?>">
+                        <input type="hidden" name="ambiente" id="cert_ambiente" value="<?php echo View::e($ambiente); ?>">
                         <div class="form-group"><label>2. Subir Certificado (.crt / PEM)</label><input type="file" name="cert_file" class="form-control input-sm"></div>
                         <button type="submit" class="btn btn-success btn-sm"><i class="fa fa-upload"></i> Validar y Guardar Certificado</button>
                     </form>
@@ -185,50 +203,78 @@ use App\Core\View;
 
 <script>
 $(function(){
+    function showAjaxError(xhr){
+        var msg = 'Error de comunicación con el servidor (' + xhr.status + ').';
+        if (xhr.responseJSON && xhr.responseJSON.error) {
+            msg = xhr.responseJSON.error;
+        } else if (xhr.responseText) {
+            try {
+                var parsed = JSON.parse(xhr.responseText);
+                if (parsed && parsed.error) msg = parsed.error;
+            } catch (e) {}
+        }
+        alert(msg);
+    }
+
+    $('#selectEmisorExistente').on('change', function(){
+        location.href = '<?php echo View::url('/arca/config'); ?>?emisor_id=' + encodeURIComponent($(this).val());
+    });
+
+    $('#emisor_ambiente').on('change', function(){
+        $('#cert_ambiente').val($(this).val());
+    });
+
     $('#formEmisor').on('submit', function(e){
         e.preventDefault();
         $.post('<?php echo View::url('/arca/config/emisor'); ?>', $(this).serialize(), function(r){
-            alert(r.ok ? r.message : r.error);
-            if (r.ok) location.reload();
-        }, 'json');
+            if (r.ok && r.emisor_id) {
+                $('#emisor_id').val(r.emisor_id);
+                $('#cert_emisor_id').val(r.emisor_id);
+                alert(r.message);
+                location.href = '<?php echo View::url('/arca/config'); ?>?emisor_id=' + encodeURIComponent(r.emisor_id);
+            } else {
+                alert(r.error || 'No se pudo guardar el emisor.');
+            }
+        }, 'json').fail(showAjaxError);
     });
     $('#btnGenCsr').on('click', function(){
         $.post('<?php echo View::url('/arca/config/csr'); ?>', {emisor_id: $('#emisor_id').val(), ambiente: $('#emisor_ambiente').val()}, function(r){
             if (r.ok) { $('#csr_output').val(r.csr_pem); alert(r.message); } else { alert(r.error); }
-        }, 'json');
+        }, 'json').fail(showAjaxError);
     });
     $('#formUploadCert').on('submit', function(e){
         e.preventDefault();
         var fd = new FormData(this);
         $.ajax({url: '<?php echo View::url('/arca/config/certificado'); ?>', type: 'POST', data: fd, processData: false, contentType: false, dataType: 'json',
-            success: function(r){ alert(r.ok ? r.message : r.error); if (r.ok) location.reload(); }
+            success: function(r){ alert(r.ok ? r.message : r.error); if (r.ok) location.reload(); },
+            error: showAjaxError
         });
     });
     $('#btnSyncPv').on('click', function(){
         $.post('<?php echo View::url('/arca/config/puntos-venta'); ?>', {emisor_id: $('#emisor_id').val(), ambiente: $('#emisor_ambiente').val()}, function(r){
             alert(r.ok ? r.message : r.error); if (r.ok) location.reload();
-        }, 'json');
+        }, 'json').fail(showAjaxError);
     });
     $('#formCategorias').on('submit', function(e){
         e.preventDefault();
-        $.post('<?php echo View::url('/arca/config/categorias'); ?>', $(this).serialize(), function(r){ alert(r.ok ? r.message : r.error); }, 'json');
+        $.post('<?php echo View::url('/arca/config/categorias'); ?>', $(this).serialize(), function(r){ alert(r.ok ? r.message : r.error); }, 'json').fail(showAjaxError);
     });
     $('#formParams').on('submit', function(e){
         e.preventDefault();
-        $.post('<?php echo View::url('/arca/config/guardar'); ?>', $(this).serialize(), function(r){ alert(r.ok ? r.message : r.error); if (r.ok) location.reload(); }, 'json');
+        $.post('<?php echo View::url('/arca/config/guardar'); ?>', $(this).serialize(), function(r){ alert(r.ok ? r.message : r.error); if (r.ok) location.reload(); }, 'json').fail(showAjaxError);
     });
     $('#btnSyncParams').on('click', function(){
-        $.post('<?php echo View::url('/arca/config/sync-params'); ?>', {}, function(r){ alert(r.ok ? r.message : r.error); }, 'json');
+        $.post('<?php echo View::url('/arca/config/sync-params'); ?>', {}, function(r){ alert(r.ok ? r.message : r.error); }, 'json').fail(showAjaxError);
     });
     $('#btnTestArca').on('click', function(){
         $.post('<?php echo View::url('/arca/config/test'); ?>', {}, function(r){
             $('#diagArcaRes').html(r.ok
                 ? '<div class="alert alert-success"><b>OK:</b> ' + r.message + ' (App: ' + r.app_server + ', DB: ' + r.db_server + ', Auth: ' + r.auth_server + ', TA vto: ' + r.ta_vence + ')</div>'
                 : '<div class="alert alert-danger">' + r.error + '</div>');
-        }, 'json');
+        }, 'json').fail(showAjaxError);
     });
     $('#btnTestEmail').on('click', function(){
-        $.post('<?php echo View::url('/arca/config/test-email'); ?>', {email: $('#test_email_addr').val()}, function(r){ alert(r.ok ? r.message : r.error); }, 'json');
+        $.post('<?php echo View::url('/arca/config/test-email'); ?>', {email: $('#test_email_addr').val()}, function(r){ alert(r.ok ? r.message : r.error); }, 'json').fail(showAjaxError);
     });
 });
 </script>
