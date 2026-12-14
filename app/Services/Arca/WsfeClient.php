@@ -25,18 +25,10 @@ class WsfeClient
     public function dummy()
     {
         $res = $this->callSoap('FEDummy', '<FEDummy xmlns="' . self::NS . '" />');
-        $app = 'DOWN';
-        $db = 'DOWN';
-        $auth = 'DOWN';
-        if (preg_match('/<AppServer[^>]*>(.*?)<\/AppServer>/i', $res, $m)) {
-            $app = trim($m[1]);
-        }
-        if (preg_match('/<DbServer[^>]*>(.*?)<\/DbServer>/i', $res, $m)) {
-            $db = trim($m[1]);
-        }
-        if (preg_match('/<AuthServer[^>]*>(.*?)<\/AuthServer>/i', $res, $m)) {
-            $auth = trim($m[1]);
-        }
+        $x = new SoapXml($res);
+        $app = $x->text('AppServer', null, 'DOWN');
+        $db = $x->text('DbServer', null, 'DOWN');
+        $auth = $x->text('AuthServer', null, 'DOWN');
         return array(
             'ok'          => ($app === 'OK' && $db === 'OK' && $auth === 'OK'),
             'app_server'  => $app,
@@ -53,8 +45,9 @@ class WsfeClient
                 '<CbteTipo>' . (int)$cbteTipo . '</CbteTipo>' .
                 '</FECompUltimoAutorizado>';
         $res = $this->callSoap('FECompUltimoAutorizado', $body);
-        if (preg_match('/<CbteNro[^>]*>(\d+)<\/CbteNro>/i', $res, $m)) {
-            return (int)$m[1];
+        $nro = (new SoapXml($res))->text('CbteNro');
+        if ($nro !== '' && ctype_digit($nro)) {
+            return (int)$nro;
         }
         $this->checkErrorsInResponse($res);
         return 0;
@@ -64,24 +57,21 @@ class WsfeClient
     {
         $res = $this->callSoap('FEParamGetPtosVenta', '<FEParamGetPtosVenta xmlns="' . self::NS . '">' . $this->buildAuthXml() . '</FEParamGetPtosVenta>');
         $puntos = array();
-        if (preg_match_all('/<PtoVenta>(.*?)<\/PtoVenta>/is', $res, $matches)) {
-            foreach ($matches[1] as $itemXml) {
-                $nro = 0;
-                $emision = '';
-                $bloq = 0;
-                if (preg_match('/<Nro[^>]*>(\d+)<\/Nro>/i', $itemXml, $m)) {
-                    $nro = (int)$m[1];
-                }
-                if (preg_match('/<EmisionTipo[^>]*>(.*?)<\/EmisionTipo>/i', $itemXml, $m)) {
-                    $emision = trim($m[1]);
-                }
-                if (preg_match('/<Bloqueado[^>]*>(.*?)<\/Bloqueado>/i', $itemXml, $m)) {
-                    $bloq = (trim($m[1]) === 'S') ? 1 : 0;
-                }
-                if ($nro > 0) {
-                    $puntos[] = array('numero' => $nro, 'tipo_emision' => $emision, 'bloqueado' => $bloq);
-                }
+        $x = new SoapXml($res);
+        foreach ($x->nodes('PtoVenta') as $node) {
+            $nro = (int)$x->text('Nro', $node, '0');
+            $fchBaja = strtoupper($x->text('FchBaja', $node));
+            if ($nro <= 0 || ($fchBaja !== '' && $fchBaja !== 'NULL')) {
+                continue; // puntos de venta dados de baja no se ofrecen para emitir
             }
+            $puntos[] = array(
+                'numero'       => $nro,
+                'tipo_emision' => $x->text('EmisionTipo', $node),
+                'bloqueado'    => ($x->text('Bloqueado', $node) === 'S') ? 1 : 0,
+            );
+        }
+        if (empty($puntos)) {
+            $this->checkErrorsInResponse($res);
         }
         return $puntos;
     }
@@ -123,21 +113,12 @@ class WsfeClient
                 '</FECompConsultar>';
         $res = $this->callSoap('FECompConsultar', $body);
 
-        $cae = '';
-        $caeVto = '';
-        $resultado = '';
-        if (preg_match('/<CodAutorizacion[^>]*>(.*?)<\/CodAutorizacion>/i', $res, $m)) {
-            $cae = trim($m[1]);
-        }
-        if (preg_match('/<FchVto[^>]*>(.*?)<\/FchVto>/i', $res, $m)) {
-            $rawV = trim($m[1]);
-            if (strlen($rawV) === 8) {
-                $caeVto = substr($rawV, 0, 4) . '-' . substr($rawV, 4, 2) . '-' . substr($rawV, 6, 2);
-            }
-        }
-        if (preg_match('/<Resultado[^>]*>(.*?)<\/Resultado>/i', $res, $m)) {
-            $resultado = trim($m[1]);
-        }
+        $x = new SoapXml($res);
+        $det = $x->nodes('ResultGet');
+        $ctx = !empty($det) ? $det[0] : null;
+        $cae = $x->text('CodAutorizacion', $ctx);
+        $caeVto = (string)SoapXml::fecha($x->text('FchVto', $ctx));
+        $resultado = $x->text('Resultado', $ctx);
         return array('ok' => (!empty($cae) && $resultado === 'A'), 'cae' => $cae, 'cae_vto' => $caeVto, 'resultado' => $resultado, 'raw' => $res);
     }
 
@@ -150,8 +131,36 @@ class WsfeClient
         }
 
         try {
+            // Validaciones previas a reservar número (un fallo acá no debe dejar filas numeradas)
+            $fechaOk = \DateTime::createFromFormat('Y-m-d', (string)$cbteData['fecha_cbte']);
+            if (!$fechaOk || $fechaOk->format('Y-m-d') !== (string)$cbteData['fecha_cbte']) {
+                throw new \Exception('Fecha de comprobante inválida: ' . $cbteData['fecha_cbte']);
+            }
+            foreach (array('fch_serv_desde', 'fch_serv_hasta', 'fch_vto_pago') as $fk) {
+                if (!empty($cbteData[$fk]) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$cbteData[$fk])) {
+                    throw new \Exception("Fecha inválida en $fk: " . $cbteData[$fk]);
+                }
+            }
+            $totalCalcPre = round((float)$cbteData['imp_neto'] + (float)$cbteData['imp_iva'] + (float)$cbteData['imp_exento'] +
+                (float)$cbteData['imp_no_gravado'] + (float)$cbteData['imp_tributos'], 2);
+            if (abs($totalCalcPre - round((float)$cbteData['imp_total'], 2)) > 0.01) {
+                throw new \Exception("Inconsistencia en totales: Calculado ($totalCalcPre) != Total (" . round((float)$cbteData['imp_total'], 2) . ')');
+            }
+            if (!preg_match('/^[A-Z]{3}$/', (string)$cbteData['moneda'])) {
+                throw new \Exception('Moneda inválida.');
+            }
+
             $ultimo = $this->compUltimoAutorizado($cbteData['punto_venta'], $cbteData['tipo_cbte']);
             $proximo = $ultimo + 1;
+
+            // Evitar doble facturación: revisar, dentro del lock, comprobantes previos de la misma atención
+            if (!empty($cbteData['consulta_id']) && empty($cbteData['cbte_asociado_id'])) {
+                $this->verificarPendientesDeConsulta((int)$cbteData['consulta_id'], $cbteData, $ultimo);
+            }
+
+            // ARCA autoriza en forma correlativa: cualquier número >= próximo que tengamos reservado
+            // localmente sin autorizar NO existe en ARCA. Se libera para no bloquear la numeración.
+            $this->liberarNumerosNoAutorizados($cbteData, $proximo);
 
             $cbteData['numero'] = $proximo;
             $cbteData['estado'] = 'en_proceso';
@@ -243,6 +252,14 @@ class WsfeClient
             $timeout = false;
             try {
                 $res = $this->callSoap('FECAESolicitar', $soapBody);
+            } catch (\RuntimeException $e) {
+                // SOAP Fault / HTTP 5xx con respuesta: ARCA no procesó la solicitud. Se libera el número.
+                $duracion = (int)round((microtime(true) - $t0) * 1000);
+                ArcaService::updateComprobanteError($cbteId, 'rechazada', 'SOAP_FAULT', mb_substr($e->getMessage(), 0, 255, 'UTF-8'));
+                $this->liberarNumero($cbteId);
+                ArcaService::logEvento($cbteId, 'rechazado', 'Error SOAP de ARCA: ' . $e->getMessage());
+                ConfigService::logWs($this->emisor['id'], 'wsfe', 'FECAESolicitar', false, $duracion, 'SOAP Fault: ' . $e->getMessage());
+                throw new \Exception('ARCA devolvió un error al procesar la solicitud: ' . $e->getMessage());
             } catch (\Exception $e) {
                 $timeout = true;
             }
@@ -264,24 +281,19 @@ class WsfeClient
                 throw new \Exception('No se recibió respuesta de ARCA a tiempo. Se verificará en unos minutos.');
             }
 
-            $resultado = '';
-            $cae = '';
-            $caeVto = '';
-            if (preg_match('/<Resultado[^>]*>(.*?)<\/Resultado>/i', $res, $m)) {
-                $resultado = trim($m[1]);
+            $x = new SoapXml($res);
+            $detList = $x->nodes('FECAEDetResponse');
+            $det = !empty($detList) ? $detList[0] : null;
+            // Resultado del detalle (si no está, el de cabecera)
+            $resultado = $det ? $x->text('Resultado', $det) : '';
+            if ($resultado === '') {
+                $resultado = $x->text('Resultado');
             }
-            if (preg_match('/<CAE[^>]*>(.*?)<\/CAE>/i', $res, $m)) {
-                $cae = trim($m[1]);
-            }
-            if (preg_match('/<CAEFchVto[^>]*>(.*?)<\/CAEFchVto>/i', $res, $m)) {
-                $rawV = trim($m[1]);
-                if (strlen($rawV) === 8) {
-                    $caeVto = substr($rawV, 0, 4) . '-' . substr($rawV, 4, 2) . '-' . substr($rawV, 6, 2);
-                }
-            }
+            $cae = $det ? $x->text('CAE', $det) : '';
+            $caeVto = $det ? (string)SoapXml::fecha($x->text('CAEFchVto', $det)) : '';
 
-            $obsText = $this->extractMessages($res, 'Obs');
-            $errText = $this->extractMessages($res, 'Err');
+            $obsText = $x->messages('Obs');
+            $errText = $x->messages('Err');
             $obsCompleta = implode("\n", array_merge($errText, $obsText));
 
             if ($resultado === 'A' && !empty($cae)) {
@@ -294,11 +306,75 @@ class WsfeClient
 
             $errMotivo = !empty($errText) ? implode('; ', $errText) : (!empty($obsText) ? implode('; ', $obsText) : 'Rechazado por ARCA');
             ArcaService::updateComprobanteError($cbteId, 'rechazada', 'DATOS_RECHAZADOS', $errMotivo, $obsCompleta, $res);
+            $this->liberarNumero($cbteId);
             ArcaService::logEvento($cbteId, 'rechazado', 'Rechazado por ARCA: ' . $errMotivo);
             ConfigService::logWs($this->emisor['id'], 'wsfe', 'FECAESolicitar', false, $duracion, 'Rechazado: ' . $errMotivo);
             throw new \Exception('ARCA rechazó el comprobante: ' . $errMotivo);
         } finally {
             Database::fetchOne('SELECT RELEASE_LOCK(?)', array($lockKey));
+        }
+    }
+
+    /**
+     * Libera el número de un comprobante no autorizado (numero = NULL; MySQL admite varios NULL en el índice único).
+     */
+    private function liberarNumero($cbteId)
+    {
+        Database::execute(
+            "UPDATE arca_comprobantes SET numero = NULL, updated_at = NOW() WHERE id = ? AND estado <> 'autorizada'",
+            array((int)$cbteId)
+        );
+    }
+
+    private function liberarNumerosNoAutorizados(array $cbteData, $desdeNumero)
+    {
+        $rows = Database::fetchAll(
+            "SELECT id, numero FROM arca_comprobantes WHERE emisor_id = ? AND ambiente = ? AND punto_venta = ? AND tipo_cbte = ? " .
+            "AND numero >= ? AND estado <> 'autorizada'",
+            array((int)$this->emisor['id'], $this->ambiente, (int)$cbteData['punto_venta'], (int)$cbteData['tipo_cbte'], (int)$desdeNumero)
+        );
+        foreach ($rows as $r) {
+            Database::execute(
+                "UPDATE arca_comprobantes SET numero = NULL, estado = 'rechazada', error_codigo = 'NO_AUTORIZADO', " .
+                "error_motivo = ?, locked_at = NULL, updated_at = NOW() WHERE id = ?",
+                array('Número ' . (int)$r['numero'] . ' no fue autorizado por ARCA (último autorizado: ' . ((int)$desdeNumero - 1) . '). Número liberado.', (int)$r['id'])
+            );
+            ArcaService::logEvento($r['id'], 'rechazado', 'Número ' . (int)$r['numero'] . ' liberado: ARCA no lo registra como autorizado.');
+        }
+    }
+
+    /**
+     * Antes de emitir una factura para una atención, resuelve comprobantes previos de esa atención
+     * que hayan quedado en error/en_proceso con número (p. ej. timeout). Si alguno resultó autorizado,
+     * se registra y se aborta para no emitir una segunda factura.
+     */
+    private function verificarPendientesDeConsulta($consultaId, array $cbteData, $ultimoMismaSerie)
+    {
+        $rows = Database::fetchAll(
+            "SELECT * FROM arca_comprobantes WHERE consulta_id = ? AND tipo_cbte IN (1, 6, 11) AND anulado = 0 " .
+            "AND (estado = 'autorizada' OR (estado IN ('error', 'en_proceso') AND numero IS NOT NULL))",
+            array((int)$consultaId)
+        );
+        foreach ($rows as $r) {
+            if ($r['estado'] === 'autorizada') {
+                throw new \Exception('El estudio ya posee una factura vigente (' . ArcaService::nombreComprobante((int)$r['tipo_cbte']) . ' ' . ArcaService::numeroCompleto($r) . ').');
+            }
+            $mismaSerie = ((int)$r['emisor_id'] === (int)$this->emisor['id'] && $r['ambiente'] === $this->ambiente &&
+                (int)$r['punto_venta'] === (int)$cbteData['punto_venta'] && (int)$r['tipo_cbte'] === (int)$cbteData['tipo_cbte']);
+            if ($mismaSerie && (int)$r['numero'] > (int)$ultimoMismaSerie) {
+                continue; // no autorizado con certeza; se libera en liberarNumerosNoAutorizados()
+            }
+            if (!$mismaSerie) {
+                throw new \Exception('El estudio tiene un comprobante pendiente de verificación (' . ArcaService::numeroCompleto($r) . ') en otro punto de venta/emisor. Espere la verificación automática.');
+            }
+            $cons = $this->compConsultar($r['punto_venta'], $r['tipo_cbte'], $r['numero']);
+            if ($cons['ok'] && !empty($cons['cae'])) {
+                ArcaService::updateComprobanteAuth($r['id'], $cons['cae'], $cons['cae_vto'], 'Autorizado: verificado antes de una nueva emisión.', null);
+                ArcaService::logEvento($r['id'], 'autorizado', 'Verificado como autorizado antes de reemitir. CAE: ' . $cons['cae']);
+                throw new \Exception('El comprobante ' . ArcaService::numeroCompleto($r) . ' de este estudio resultó autorizado por ARCA (CAE ' . $cons['cae'] . '). No se emitió una nueva factura.');
+            }
+            ArcaService::updateComprobanteError($r['id'], 'rechazada', 'NO_AUTORIZADO', 'Verificado en ARCA: no autorizado.');
+            $this->liberarNumero($r['id']);
         }
     }
 
@@ -323,8 +399,8 @@ class WsfeClient
         curl_setopt($ch, CURLOPT_POSTFIELDS, $envelope);
         curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
         curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        ArcaService::applySslOptions($ch);
         curl_setopt($ch, CURLOPT_HTTPHEADER, array(
             'Content-Type: application/soap+xml; charset=utf-8',
             'SOAPAction: "' . self::NS . $method . '"',
@@ -339,68 +415,38 @@ class WsfeClient
             throw new \Exception("Error de red cURL en $method: $err");
         }
         if ($code >= 500) {
-            throw new \Exception("El servidor de ARCA respondió con error HTTP $code");
+            // Respuesta recibida con error (SOAP Fault): la solicitud no fue procesada
+            $fault = (new SoapXml((string)$res))->fault();
+            throw new \RuntimeException("HTTP $code en $method" . ($fault !== '' ? ": $fault" : ''));
         }
         return (string)$res;
-    }
-
-    private function extractMessages($xml, $tag)
-    {
-        $list = array();
-        if (preg_match_all('/<' . $tag . '>(.*?)<\/' . $tag . '>/is', $xml, $matches)) {
-            foreach ($matches[1] as $node) {
-                $c = '';
-                $msg = '';
-                if (preg_match('/<Code[^>]*>(.*?)<\/Code>/i', $node, $cm)) {
-                    $c = trim($cm[1]);
-                }
-                if (preg_match('/<Msg[^>]*>(.*?)<\/Msg>/i', $node, $mm)) {
-                    $msg = trim($mm[1]);
-                }
-                $list[] = "[$c] $msg";
-            }
-        }
-        return $list;
     }
 
     private function parseParamRecords($soapXml, $tagItem)
     {
         $records = array();
-        if (preg_match_all('/<' . $tagItem . '>(.*?)<\/' . $tagItem . '>/is', $soapXml, $matches)) {
-            foreach ($matches[1] as $itemXml) {
-                $id = '';
-                $desc = '';
-                $desde = null;
-                $hasta = null;
-                if (preg_match('/<Id[^>]*>(.*?)<\/Id>/i', $itemXml, $m)) {
-                    $id = trim($m[1]);
-                }
-                if (preg_match('/<Desc[^>]*>(.*?)<\/Desc>/i', $itemXml, $m)) {
-                    $desc = trim($m[1]);
-                }
-                if (preg_match('/<FchDesde[^>]*>(.*?)<\/FchDesde>/i', $itemXml, $m)) {
-                    $d = trim($m[1]);
-                    if (strlen($d) === 8) {
-                        $desde = substr($d, 0, 4) . '-' . substr($d, 4, 2) . '-' . substr($d, 6, 2);
-                    }
-                }
-                if (preg_match('/<FchHasta[^>]*>(.*?)<\/FchHasta>/i', $itemXml, $m)) {
-                    $h = trim($m[1]);
-                    if (strlen($h) === 8) {
-                        $hasta = substr($h, 0, 4) . '-' . substr($h, 4, 2) . '-' . substr($h, 6, 2);
-                    }
-                }
-                if ($id !== '') {
-                    $records[] = array('codigo' => $id, 'descripcion' => $desc, 'vigente_desde' => $desde, 'vigente_hasta' => $hasta);
-                }
+        $x = new SoapXml($soapXml);
+        foreach ($x->nodes($tagItem) as $node) {
+            $id = $x->text('Id', $node);
+            if ($id === '') {
+                continue;
             }
+            $records[] = array(
+                'codigo'        => $id,
+                'descripcion'   => $x->text('Desc', $node),
+                'vigente_desde' => SoapXml::fecha($x->text('FchDesde', $node)),
+                'vigente_hasta' => SoapXml::fecha($x->text('FchHasta', $node)),
+            );
+        }
+        if (empty($records)) {
+            $this->checkErrorsInResponse($soapXml);
         }
         return $records;
     }
 
     private function checkErrorsInResponse($soapXml)
     {
-        $errs = $this->extractMessages($soapXml, 'Err');
+        $errs = (new SoapXml($soapXml))->messages('Err');
         if (!empty($errs)) {
             throw new \Exception('ARCA: ' . implode('; ', $errs));
         }

@@ -8,6 +8,12 @@ class ConfigService
 {
     private static $encryptedKeys = array('email_smtp_pass');
 
+    /**
+     * Monto a partir del cual se debe identificar al consumidor final (RG 5700/2025, vigente desde
+     * el 29/05/2025: $ 10.000.000, monto fijo sin actualización semestral).
+     */
+    const UMBRAL_CF_DEFAULT = 10000000;
+
     private static $defaults = array(
         'ambiente'                 => 'homologacion',
         'servicio_activo'          => '1',
@@ -16,7 +22,7 @@ class ConfigService
         'moneda_default'           => 'PES',
         'vencimiento_pago_dias'    => '0',
         'medio_pago_default'       => 'EFECTIVO',
-        'umbral_consumidor_final'  => '344488',
+        'umbral_consumidor_final'  => '10000000',
         'alicuota_iva_default'     => '3',
         'canal_envio_default'      => 'ambos',
         'email_smtp_host'          => 'smtp.gmail.com',
@@ -53,6 +59,25 @@ class ConfigService
             return $default;
         }
         return isset(self::$defaults[$key]) ? self::$defaults[$key] : null;
+    }
+
+    /**
+     * Umbral de identificación de consumidor final: el configurado si es un número positivo,
+     * si no el de la normativa vigente (antes un valor vacío daba 0 y exigía DNI siempre).
+     */
+    public static function getUmbralConsumidorFinal()
+    {
+        $v = self::get('umbral_consumidor_final', null);
+        $n = is_numeric($v) ? (float)$v : 0.0;
+        return $n > 0 ? $n : (float)self::UMBRAL_CF_DEFAULT;
+    }
+
+    /**
+     * ¿Debe identificarse al receptor? (montos iguales o superiores al umbral)
+     */
+    public static function requiereIdentificacion($importe)
+    {
+        return (float)$importe >= self::getUmbralConsumidorFinal();
     }
 
     public static function set($key, $value, $userId = null)

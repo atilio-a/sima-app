@@ -29,6 +29,7 @@ class CloudApiClient
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_TIMEOUT, $this->timeout);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
         curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
         curl_setopt($ch, CURLOPT_HTTPHEADER, array(
             'Authorization: Bearer ' . $this->accessToken,
@@ -37,6 +38,8 @@ class CloudApiClient
 
         $response = curl_exec($ch);
         $curlErr = curl_error($ch);
+        $curlErrno = curl_errno($ch);
+        $connectTime = (float)curl_getinfo($ch, CURLINFO_CONNECT_TIME);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
 
@@ -193,13 +196,21 @@ class CloudApiClient
         curl_close($ch);
 
         if ($curlErr) {
+            // Timeout de lectura con la conexión ya establecida: Meta pudo haber aceptado el mensaje
+            // y no hay clave de idempotencia, así que NO se reintenta automáticamente (evita duplicados).
+            // Errores SSL (35/51/60/77): configuración local (curl.cainfo), reintentar no sirve.
+            $sslErrors = array(35, 51, 58, 60, 77);
+            $timedOutAfterConnect = ($curlErrno === 28 && $connectTime > 0);
+            $transient = !$timedOutAfterConnect && !in_array($curlErrno, $sslErrors, true);
             return array(
                 'ok'            => false,
                 'wa_message_id' => null,
                 'error_code'    => 'ERROR_RED',
-                'error_reason'  => ErrorCatalog::getText('ERROR_RED'),
-                'error_detail'  => $curlErr,
-                'is_transient'  => true,
+                'error_reason'  => $timedOutAfterConnect
+                    ? 'Sin respuesta de WhatsApp a tiempo: el envío es incierto, verifique antes de reenviar'
+                    : ErrorCatalog::getText('ERROR_RED'),
+                'error_detail'  => "cURL #$curlErrno: $curlErr",
+                'is_transient'  => $transient,
             );
         }
 

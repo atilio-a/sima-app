@@ -72,4 +72,27 @@ class Database
         $stmt->execute($params);
         return (int)$pdo->lastInsertId();
     }
+
+    /**
+     * Ejecuta $fn dentro de una transacción. Si ya hay una abierta, la reutiliza.
+     * Hace rollback y relanza ante cualquier excepción.
+     */
+    public static function transaction(callable $fn)
+    {
+        $pdo = self::getConnection();
+        if ($pdo->inTransaction()) {
+            return $fn();
+        }
+        $pdo->beginTransaction();
+        try {
+            $result = $fn();
+            $pdo->commit();
+            return $result;
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
 }

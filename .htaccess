@@ -1,5 +1,12 @@
+# Denegar acceso directo a archivos sensibles aunque mod_rewrite esté desactivado
+<FilesMatch "^\.|\.(env|sql|md|json|lock|key|log|ini|yaml|yml)$">
+    Require all denied
+</FilesMatch>
+
 <IfModule mod_rewrite.c>
     RewriteEngine On
+    # Bloquear carpetas internas
+    RewriteRule ^(app|config|cron|database|docs|lib|openspec|storage|vendor|views)(/|$) - [F,L]
     RewriteRule ^$ public/ [L]
     RewriteRule (.*) public/$1 [L]
 </IfModule>

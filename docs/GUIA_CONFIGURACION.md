@@ -189,6 +189,8 @@ En el panel derecho **Webhook de Meta** de `/whatsapp/config`:
 1. Copiá el valor del campo **Callback URL** (por ejemplo: `https://tu-dominio.com/sima-app/public/webhook/whatsapp`).
    - > [!IMPORTANT]
      > En producción debe ser una URL **HTTPS** accesible públicamente desde internet. Este endpoint (`/webhook/whatsapp`) está exento de login y CSRF para que Meta pueda llamarlo.
+   - > [!WARNING]
+     > El **App Secret** es obligatorio: sin él, el webhook responde `403` y no procesa eventos, porque no hay forma de verificar la firma `X-Hub-Signature-256` de Meta (cualquiera podría dar de baja pacientes o falsificar estados).
 2. En **Meta for Developers → WhatsApp → Configuración → Webhook**:
    - Pegá la **Callback URL**.
    - Pegá el mismo **Webhook Verify Token** que guardaste en el Paso 2.
@@ -210,3 +212,60 @@ Configurá en el servidor la ejecución periódica (ej. cada 5 minutos) de:
 php d:\workspace\sima-app\cron\whatsapp_enviar_pendientes.php
 ```
 *(Procesa la cola de recordatorios pendientes respetando la franja horaria y el máximo de reintentos configurados.)*
+
+*(Además, purga del log de webhooks los registros con más de `WHATSAPP_WEBHOOK_LOG_DIAS` días, por defecto 30, porque contienen teléfonos y textos de pacientes. Si el turno se reprogramó en el SIMA después de enviar el recordatorio, el cron lo detecta y reenvía el aviso con la nueva fecha.)*
+
+---
+
+## 5. Instalación, Migraciones y Publicación
+
+### 5.1. Dependencias y autoload
+```powershell
+composer dump-autoload
+```
+*(No hay dependencias externas: solo genera `vendor/autoload.php`. El ejecutor de migraciones funciona aunque falte.)*
+
+### 5.2. Migraciones de base de datos
+Las migraciones se aplican con un único ejecutor que registra cada una en la tabla `schema_migrations` y **nunca vuelve a ejecutar** una ya aplicada:
+```powershell
+php database/migrations/migrate.php --status   # ver qué falta, sin cambiar nada
+php database/migrations/migrate.php            # aplicar las pendientes
+```
+- En una base existente (donde el SIMA legado o los scripts anteriores ya crearon las tablas), la primera ejecución detecta las migraciones 001-004 por sus tablas y las registra **sin re-ejecutarlas**.
+- `005` convierte las tablas `whatsapp_*` a `utf8mb4` y agrega un índice para la purga del log de webhooks.
+- `run_migrations_001_to_003.php` y `run_migration_004.php` quedan como alias obsoletos de `migrate.php`.
+
+### 5.3. Publicar con un VirtualHost apuntando a `public/` (recomendado)
+Hoy la aplicación se sirve desde `htdocs/sima-app` y depende de `.htaccess` para ocultar `.env`, `app/`, `database/`, etc. Es más seguro que Apache solo pueda servir `public/`:
+
+1. En `C:\xampp\apache\conf\extra\httpd-vhosts.conf`:
+   ```apache
+   <VirtualHost *:80>
+       ServerName sima-app.local
+       DocumentRoot "C:/xampp/htdocs/sima-app/public"
+       <Directory "C:/xampp/htdocs/sima-app/public">
+           AllowOverride All
+           Require all granted
+       </Directory>
+       ErrorLog "logs/sima-app-error.log"
+       CustomLog "logs/sima-app-access.log" common
+   </VirtualHost>
+   ```
+   *(En producción, usar `*:443` con el certificado TLS del dominio; el webhook de Meta exige HTTPS.)*
+2. Verificar que `httpd.conf` incluya `Include conf/extra/httpd-vhosts.conf` y que `mod_rewrite` esté habilitado.
+3. En los equipos de la red, apuntar `sima-app.local` al servidor (DNS interno o archivo `hosts`).
+4. Ajustar `.env` para servir desde la raíz del dominio:
+   ```ini
+   APP_BASE_PATH=
+   SESSION_COOKIE_PATH=/
+   ```
+5. Actualizar la **Callback URL** del webhook en Meta (ej. `https://sima-app.tu-dominio/webhook/whatsapp`) y reiniciar Apache.
+
+### 5.4. Variables de `.env` agregadas
+| Variable | Default | Uso |
+|---|---|---|
+| `SESSION_IDLE_TIMEOUT` | `3600` | Cierre de sesión por inactividad, en segundos (`0` lo desactiva). |
+| `WHATSAPP_WEBHOOK_LOG_DIAS` | `30` | Días de retención del log de webhooks. |
+| `ARCA_SSL_VERIFY` | `true` | Verificación TLS con ARCA. Poner `false` solo como último recurso temporal. |
+| `ARCA_CA_FILE` | *(vacío)* | Bundle de CA alternativo; si está vacío se usa `curl.cainfo` de `php.ini`. |
+

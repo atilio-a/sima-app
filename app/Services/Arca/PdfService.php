@@ -58,7 +58,13 @@ class PdfService
         $pvFmt = sprintf('%04d', (int)$cbte['punto_venta']);
         $numFmt = sprintf('%08d', (int)$cbte['numero']);
         $fileName = str_replace(array('{pv}', '{numero}'), array($pvFmt, $numFmt), $formatoNombre);
-        $filePath = $storageDir . '/' . $fileName;
+        // Sanear (evita path traversal) y anteponer tipo, CUIT y ambiente para que la Factura y la NC
+        // con el mismo número, u otro emisor/ambiente, no se pisen entre sí.
+        $fileName = preg_replace('/[^A-Za-z0-9_.\-]/', '_', basename(str_replace('\\', '/', $fileName)));
+        $fileName = preg_replace('/\.pdf$/i', '', trim($fileName, '.')) . '.pdf';
+        $cuitEm = $emisor ? preg_replace('/[^0-9]/', '', (string)$emisor['cuit']) : '0';
+        $prefijo = sprintf('%03d_%s_%s_', (int)$cbte['tipo_cbte'], $cuitEm, $cbte['ambiente'] === 'produccion' ? 'P' : 'H');
+        $filePath = $storageDir . '/' . $prefijo . $fileName;
 
         $pdf = new \TCPDF('P', 'mm', 'A4', true, 'UTF-8', false);
         $pdf->SetCreator('SIMA Gestión');

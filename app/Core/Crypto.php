@@ -46,8 +46,15 @@ class Crypto
         }
         $newKeyFile = $configDir . '/' . $domain . '_secret.key';
         if (!file_exists($newKeyFile)) {
+            if (!empty($configuredPath)) {
+                // Si se configuró una ruta explícita y no existe, generar otra clave haría
+                // ilegibles los secretos ya cifrados con la original.
+                throw new Exception('No se encuentra el archivo de clave configurado en ' . $upper . '_KEY_FILE: ' . $configuredPath);
+            }
             $random = bin2hex(random_bytes(32));
-            @file_put_contents($newKeyFile, $random);
+            if (@file_put_contents($newKeyFile, $random, LOCK_EX) === false) {
+                throw new Exception('No se pudo persistir la clave de cifrado en ' . $newKeyFile . '. Verifique permisos de escritura en config/.');
+            }
             @chmod($newKeyFile, 0600);
             return hash('sha256', $random, true);
         }

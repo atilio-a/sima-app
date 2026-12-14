@@ -101,6 +101,22 @@ class ConfigService
         return Database::fetchOne('SELECT * FROM whatsapp_webhook_log ORDER BY id DESC LIMIT 1');
     }
 
+    /**
+     * Elimina registros del log de webhooks más antiguos que $dias (contienen teléfonos y textos
+     * de pacientes). Borra en lotes para no bloquear la tabla. Devuelve la cantidad eliminada.
+     */
+    public static function purgeWebhookLog($dias = 30)
+    {
+        $dias = max(1, (int)$dias);
+        $limite = date('Y-m-d H:i:s', time() - $dias * 86400);
+        $total = 0;
+        do {
+            $n = Database::execute('DELETE FROM whatsapp_webhook_log WHERE created_at < ? LIMIT 5000', array($limite));
+            $total += $n;
+        } while ($n === 5000);
+        return $total;
+    }
+
     public static function logWebhook($payload, $firmaOk)
     {
         Database::execute(

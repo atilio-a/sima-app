@@ -10,9 +10,17 @@ class UserModel
 {
     public static function findByLogin($login)
     {
+        // Prioriza coincidencia exacta de username; luego email. Ante duplicados, el activo y más antiguo.
+        $user = Database::fetchOne(
+            'SELECT * FROM user WHERE username = ? ORDER BY is_active DESC, id ASC LIMIT 1',
+            array($login)
+        );
+        if ($user) {
+            return $user;
+        }
         return Database::fetchOne(
-            'SELECT * FROM user WHERE username = ? OR email = ? LIMIT 1',
-            array($login, $login)
+            "SELECT * FROM user WHERE email = ? AND email <> '' ORDER BY is_active DESC, id ASC LIMIT 1",
+            array($login)
         );
     }
 
@@ -115,7 +123,44 @@ class UserModel
         }
     }
 
+    /**
+     * Cambia solo la contraseña (hash legado + moderno), sin tocar roles ni datos.
+     */
+    public static function setPassword($userId, $plainPassword)
+    {
+        $uid = (int)$userId;
+        Database::transaction(function () use ($uid, $plainPassword) {
+            Database::execute('UPDATE user SET password = ? WHERE id = ?', array(sha1(md5((string)$plainPassword)), $uid));
+            UserModel::saveModernPasswordHash($uid, $plainPassword);
+        });
+    }
+
+    /**
+     * Cantidad de usuarios activos con el rol de sistema 'admin' (activo), opcionalmente excluyendo uno.
+     */
+    public static function countActiveAdmins($excludeUserId = null)
+    {
+        $sql = 'SELECT COUNT(DISTINCT u.id) c FROM sys_user_roles ur ' .
+               'JOIN sys_roles r ON r.id = ur.role_id AND r.activo = 1 ' .
+               'JOIN user u ON u.id = ur.user_id AND u.is_active = 1 ' .
+               "WHERE r.slug = 'admin'";
+        $params = array();
+        if ($excludeUserId !== null) {
+            $sql .= ' AND u.id <> ?';
+            $params[] = (int)$excludeUserId;
+        }
+        $row = Database::fetchOne($sql, $params);
+        return $row ? (int)$row['c'] : 0;
+    }
+
     public static function create(array $data, array $roleIds, $assignedBy = null)
+    {
+        return Database::transaction(function () use ($data, $roleIds, $assignedBy) {
+            return UserModel::createInTx($data, $roleIds, $assignedBy);
+        });
+    }
+
+    private static function createInTx(array $data, array $roleIds, $assignedBy)
     {
         $legacyPass = !empty($data['password']) ? sha1(md5($data['password'])) : '';
         $newId = Database::insert(
@@ -141,6 +186,13 @@ class UserModel
     }
 
     public static function update($id, array $data, array $roleIds, $assignedBy = null)
+    {
+        Database::transaction(function () use ($id, $data, $roleIds, $assignedBy) {
+            UserModel::updateInTx($id, $data, $roleIds, $assignedBy);
+        });
+    }
+
+    private static function updateInTx($id, array $data, array $roleIds, $assignedBy)
     {
         $uid = (int)$id;
         Database::execute(

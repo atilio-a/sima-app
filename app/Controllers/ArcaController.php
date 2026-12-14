@@ -128,10 +128,10 @@ class ArcaController
         if ($importe <= 0) {
             $importe = (float)$consulta['precio_obra'];
         }
-        $umbralCf = (float)ConfigService::get('umbral_consumidor_final', 191624);
+        $umbralCf = ConfigService::getUmbralConsumidorFinal();
         $cleanDni = preg_replace('/[^0-9]/', '', (string)$pac['no']);
-        $alertaDni = ($cleanDni === '' && $importe > $umbralCf)
-            ? 'Para importes superiores a $ ' . number_format($umbralCf, 2, ',', '.') . ' el DNI es obligatorio (RN-08).'
+        $alertaDni = ($cleanDni === '' && ConfigService::requiereIdentificacion($importe))
+            ? 'Para importes de $ ' . number_format($umbralCf, 2, ',', '.') . ' o superiores el DNI es obligatorio (RN-08).'
             : '';
 
         View::json(array(
@@ -184,6 +184,7 @@ class ArcaController
                 'total'          => number_format((float)$cbte['imp_total'], 2, ',', '.'),
                 'pdf_url'        => View::url('/arca/pdf?id=' . (int)$cbte['id']),
                 'envios'         => $res['envios'],
+                'advertencias'   => isset($res['advertencias']) ? $res['advertencias'] : array(),
             ));
         } catch (\Throwable $e) {
             View::json(array('ok' => false, 'error' => $e->getMessage()));
@@ -304,7 +305,19 @@ class ArcaController
     public function descargarPdf()
     {
         $id = !empty($_GET['id']) ? (int)$_GET['id'] : 0;
-        $path = PdfService::ensurePdf($id);
+        $cbte = ArcaService::getComprobanteById($id);
+        if (!$cbte || $cbte['estado'] !== 'autorizada') {
+            http_response_code(404);
+            echo 'Solo se puede descargar el PDF de comprobantes autorizados.';
+            exit;
+        }
+        try {
+            $path = PdfService::ensurePdf($id);
+        } catch (\Throwable $e) {
+            http_response_code(500);
+            echo 'No se pudo generar el PDF del comprobante.';
+            exit;
+        }
         if (!$path || !file_exists($path)) {
             http_response_code(404);
             echo 'PDF no encontrado.';
@@ -321,6 +334,9 @@ class ArcaController
     {
         $id = !empty($_POST['comprobante_id']) ? (int)$_POST['comprobante_id'] : 0;
         $canal = !empty($_POST['canal']) ? trim((string)$_POST['canal']) : 'ambos';
+        if (!in_array($canal, array('email', 'whatsapp', 'ambos'), true)) {
+            View::json(array('ok' => false, 'error' => 'Canal de envío inválido.'));
+        }
         $cbte = ArcaService::getComprobanteById($id);
         if (!$cbte || $cbte['estado'] !== 'autorizada') {
             View::json(array('ok' => false, 'error' => 'Solo se pueden reenviar comprobantes autorizados.'));
@@ -389,13 +405,18 @@ class ArcaController
         echo "\xEF\xBB\xBF";
         $fp = fopen('php://output', 'w');
         fputcsv($fp, array('ID', 'Fecha', 'Tipo', 'Numero', 'CAE', 'Vto CAE', 'Doc Nro', 'Receptor', 'Categoria', 'Neto', 'Exento', 'IVA', 'Total', 'Estado', 'Anulado', 'Ambiente', 'Emisor'), ';');
+        // Neutraliza inyección de fórmulas en Excel (celdas que empiezan con = + - @)
+        $csvSafe = function ($v) {
+            $v = (string)$v;
+            return ($v !== '' && strpos('=+-@', $v[0]) !== false && !is_numeric($v)) ? "'" . $v : $v;
+        };
         foreach ($rows as $r) {
-            fputcsv($fp, array(
+            fputcsv($fp, array_map($csvSafe, array(
                 $r['id'], $r['fecha_cbte'], ArcaService::nombreComprobante((int)$r['tipo_cbte']),
                 ArcaService::numeroCompleto($r), $r['cae'], $r['cae_vto'], $r['receptor_doc_nro'],
                 $r['receptor_nombre'], $r['categoria_nombre'], $r['imp_neto'], $r['imp_exento'],
                 $r['imp_iva'], $r['imp_total'], $r['estado'], $r['anulado'], $r['ambiente'], $r['emisor_nombre'],
-            ), ';');
+            )), ';');
         }
         fclose($fp);
         exit;
@@ -453,6 +474,15 @@ class ArcaController
             'wa_plantilla_comprobante', 'wa_plantilla_idioma', 'pdf_leyenda_pie', 'pdf_nombre_formato',
             'alerta_vencimiento_dias', 'alertas_email', 'filtro_solo_particular',
         );
+        if (isset($_POST['ambiente']) && !in_array($_POST['ambiente'], array('homologacion', 'produccion'), true)) {
+            View::json(array('ok' => false, 'error' => 'Ambiente inválido.'));
+        }
+        if (isset($_POST['pdf_nombre_formato'])) {
+            $fmt = trim((string)$_POST['pdf_nombre_formato']);
+            if ($fmt !== '' && !preg_match('/^[A-Za-z0-9_.{}\-]+\.pdf$/', $fmt)) {
+                View::json(array('ok' => false, 'error' => 'Formato de nombre de PDF inválido: use letras, números, _ - . y {pv} {numero}, terminando en .pdf'));
+            }
+        }
         foreach ($keys as $k) {
             if (isset($_POST[$k])) {
                 ConfigService::set($k, trim((string)$_POST[$k]), $uid);
@@ -485,7 +515,7 @@ class ArcaController
                 'condicion_iva'      => isset($_POST['condicion_iva']) ? trim((string)$_POST['condicion_iva']) : 'responsable_inscripto',
                 'ingresos_brutos'    => isset($_POST['ingresos_brutos']) ? trim((string)$_POST['ingresos_brutos']) : '',
                 'inicio_actividades' => isset($_POST['inicio_actividades']) ? trim((string)$_POST['inicio_actividades']) : null,
-                'ambiente'           => isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : 'homologacion',
+                'ambiente'           => self::ambienteFromPost('homologacion'),
                 'es_default'         => !empty($_POST['es_default']) ? 1 : 0,
                 'activo'             => isset($_POST['activo']) ? (int)$_POST['activo'] : 1,
             ));
@@ -499,7 +529,7 @@ class ArcaController
     public function generateCsr()
     {
         $emisorId = !empty($_POST['emisor_id']) ? (int)$_POST['emisor_id'] : 0;
-        $ambiente = isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : ConfigService::get('ambiente', 'homologacion');
+        $ambiente = self::ambienteFromPost();
         $emisor = ConfigService::getEmisorById($emisorId);
         if (!$emisor) {
             View::json(array('ok' => false, 'error' => 'Primero debe guardar los datos del emisor.'));
@@ -515,7 +545,7 @@ class ArcaController
     public function uploadCert()
     {
         $emisorId = !empty($_POST['emisor_id']) ? (int)$_POST['emisor_id'] : 0;
-        $ambiente = isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : ConfigService::get('ambiente', 'homologacion');
+        $ambiente = self::ambienteFromPost();
         $crtPem = '';
         if (!empty($_FILES['cert_file']['tmp_name'])) {
             $crtPem = (string)file_get_contents($_FILES['cert_file']['tmp_name']);
@@ -527,7 +557,9 @@ class ArcaController
         }
         try {
             $cert = ConfigService::uploadCertificado($emisorId, $ambiente, $crtPem);
-            View::json(array('ok' => true, 'message' => 'Certificado validado y guardado. Vence: ' . $cert['vence_el'], 'cert' => $cert));
+            // No devolver la fila completa: incluye la clave privada cifrada y el CSR
+            View::json(array('ok' => true, 'message' => 'Certificado validado y guardado. Vence: ' . $cert['vence_el'],
+                'cert' => array('vence_el' => $cert['vence_el'], 'titular' => isset($cert['titular']) ? $cert['titular'] : null)));
         } catch (\Throwable $e) {
             View::json(array('ok' => false, 'error' => $e->getMessage()));
         }
@@ -536,7 +568,7 @@ class ArcaController
     public function syncPuntosVenta()
     {
         $emisorId = !empty($_POST['emisor_id']) ? (int)$_POST['emisor_id'] : 0;
-        $ambiente = isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : ConfigService::get('ambiente', 'homologacion');
+        $ambiente = self::ambienteFromPost();
         $emisor = $emisorId ? ConfigService::getEmisorById($emisorId) : ConfigService::getDefaultEmisor($ambiente);
         if (!$emisor) {
             View::json(array('ok' => false, 'error' => 'Emisor no encontrado.'));
@@ -593,7 +625,7 @@ class ArcaController
 
     public function testConnection()
     {
-        $ambiente = isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : ConfigService::get('ambiente', 'homologacion');
+        $ambiente = self::ambienteFromPost();
         $emisor = ConfigService::getDefaultEmisor($ambiente);
         if (!$emisor) {
             View::json(array('ok' => false, 'error' => 'No hay emisor configurado para ' . $ambiente));
@@ -659,5 +691,17 @@ class ArcaController
             View::json(array('ok' => false, 'error' => $res['error']));
         }
         View::json(array('ok' => true, 'message' => 'API WhatsApp conectada (' . $res['display_phone_number'] . '). Teléfono destino normalizado: ' . $norm['legible']));
+    }
+
+    /**
+     * Ambiente recibido por POST, restringido a valores válidos.
+     */
+    private static function ambienteFromPost($default = null)
+    {
+        $amb = isset($_POST['ambiente']) ? trim((string)$_POST['ambiente']) : '';
+        if (in_array($amb, array('homologacion', 'produccion'), true)) {
+            return $amb;
+        }
+        return $default !== null ? $default : ConfigService::get('ambiente', 'homologacion');
     }
 }

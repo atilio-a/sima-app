@@ -102,7 +102,7 @@ sima-app/
 ├── database/migrations/
 │   ├── 004_rbac_up.sql                 # Tablas RBAC + seed inicial
 │   ├── 004_rbac_down.sql               # Rollback RBAC
-│   └── run_migration_004.php           # Ejecutor CLI PDO
+│   └── migrate.php                     # Ejecutor único (registra en schema_migrations)
 ├── lib/                                # PHPMailer y TCPDF locales (.htaccess denegado)
 ├── public/
 │   ├── .htaccess                       # Rewrite a index.php
@@ -161,7 +161,7 @@ sima-app/
 1. **Iniciar MySQL** y verificar credenciales en `.env`.
 2. **Ejecutar migración RBAC:**
    ```powershell
-   php database/migrations/run_migration_004.php
+   php database/migrations/migrate.php
    ```
 3. **Configurar secretos y almacenamiento en `.env`:**
    - Asegurar que `WHATSAPP_KEY_FILE` / `ARCA_KEY_FILE` (o `WHATSAPP_ENCRYPTION_KEY` / `ARCA_ENCRYPTION_KEY`) apunten a las mismas claves usadas por el SIMA actual para descifrar tokens y certificados existentes.

@@ -32,7 +32,22 @@ class ReminderService
             return 'Paciente';
         }
         $parts = preg_split('/\s+/', $clean);
-        return ucfirst(strtolower($parts[0]));
+        return mb_convert_case($parts[0], MB_CASE_TITLE, 'UTF-8');
+    }
+
+    /**
+     * Criterio único de turno cancelado (usado al generar y al enviar).
+     */
+    public static function isTurnoCancelado(array $r)
+    {
+        $sick = strtoupper((string)(isset($r['sick']) ? $r['sick'] : ''));
+        return (int)$r['status_id'] === 4 || (int)$r['payment_id'] === 3 || $sick === 'ANULADO' || $sick === 'DEVOLVER';
+    }
+
+    private static function truncate($text, $max)
+    {
+        $text = (string)$text;
+        return mb_strlen($text, 'UTF-8') > $max ? mb_substr($text, 0, $max - 1, 'UTF-8') . '…' : $text;
     }
 
     public static function adjustToDaytimeWindow($datetimeStr, $desdeTime = '09:00', $hastaTime = '20:00')
@@ -114,7 +129,8 @@ class ReminderService
 
         $turnoDateTimeStr = "$dateAt $timeAt:00";
         $turnoTimestamp   = strtotime($turnoDateTimeStr);
-        $createdTimestamp = strtotime(!empty($r['created_at']) ? $r['created_at'] : date('Y-m-d H:i:s'));
+        // Si no se conoce la fecha de creación del turno, no se aplica la regla de turno tardío
+        $createdTimestamp = !empty($r['created_at']) ? strtotime($r['created_at']) : false;
         $nowTimestamp     = time();
 
         $variablesJson = json_encode(array(
@@ -125,7 +141,7 @@ class ReminderService
         ));
 
         $telDestino = !empty($pacient['telefono_whatsapp']) ? $pacient['telefono_whatsapp'] : null;
-        $esCancelado = ((int)$r['status_id'] === 4 || (int)$r['payment_id'] === 3 || strtoupper((string)$r['sick']) === 'ANULADO' || strtoupper((string)$r['sick']) === 'DEVOLVER');
+        $esCancelado = self::isTurnoCancelado($r);
         $esVencido = ($turnoTimestamp <= $nowTimestamp);
         $tieneConsent = ((int)$pacient['acepta_whatsapp'] === 1);
         $tieneTelValido = (!empty($telDestino) && preg_match('/^549\d{10}$/', $telDestino));
@@ -153,7 +169,7 @@ class ReminderService
         } elseif (!$tieneTelValido) {
             $estado24 = self::ESTADO_OMITIDO;
             $cod24 = 'TELEFONO_INVALIDO';
-        } elseif (($turnoTimestamp - $createdTimestamp) < 86400) {
+        } elseif ($createdTimestamp !== false && ($turnoTimestamp - $createdTimestamp) < 86400) {
             $estado24 = self::ESTADO_OMITIDO;
             $cod24 = 'TURNO_TARDIO';
         }
@@ -201,28 +217,79 @@ class ReminderService
     private static function upsertReminder($turnoId, $pacienteId, $tipo, $estado, $telefono, $plantilla, $variablesJson, $progStr, $cod, $mot)
     {
         $existing = Database::fetchOne(
-            'SELECT id, estado FROM whatsapp_recordatorios WHERE turno_id = ? AND tipo = ? LIMIT 1',
+            'SELECT id, estado, variables_json FROM whatsapp_recordatorios WHERE turno_id = ? AND tipo = ? LIMIT 1',
             array($turnoId, $tipo)
         );
 
         if ($existing) {
-            if (in_array($existing['estado'], array(self::ESTADO_ENVIADO, self::ESTADO_ENTREGADO, self::ESTADO_LEIDO), true)) {
+            $cur = $existing['estado'];
+            $yaEnviado = in_array($cur, array(self::ESTADO_ENVIADO, self::ESTADO_ENTREGADO, self::ESTADO_LEIDO), true);
+
+            // Turno reprogramado después de notificar: se reabre el recordatorio para avisar la nueva fecha/hora
+            if ($yaEnviado && $estado === self::ESTADO_PENDIENTE && self::fechaTurnoCambio($existing['variables_json'], $variablesJson)) {
+                Database::execute(
+                    "UPDATE whatsapp_recordatorios SET estado = 'pendiente', paciente_id = ?, telefono_destino = ?, plantilla = ?, " .
+                    'variables_json = ?, fecha_programada = ?, wa_message_id = NULL, fecha_envio = NULL, intentos = 0, ' .
+                    'proximo_reintento = NULL, error_codigo = NULL, error_motivo = NULL, error_detalle = NULL, locked_at = NULL, ' .
+                    'updated_at = NOW() WHERE id = ?',
+                    array($pacienteId, $telefono, $plantilla, $variablesJson, $progStr, (int)$existing['id'])
+                );
+                self::logEvent($existing['id'], 'reprogramado', ErrorCatalog::getText('TURNO_REPROGRAMADO') .
+                    ' (antes: ' . self::fechaTurnoTexto($existing['variables_json']) . ', ahora: ' . self::fechaTurnoTexto($variablesJson) . ')');
                 return;
             }
+
+            // Nunca tocar recordatorios ya enviados o con un envío en curso (evita duplicados)
+            if ($yaEnviado || $cur === 'en_proceso') {
+                return;
+            }
+            // Un fallido conserva su estado/reintentos; solo se cancela u omite si cambió el turno o el consentimiento
+            if ($cur === self::ESTADO_FALLIDO && $estado === self::ESTADO_PENDIENTE) {
+                Database::execute(
+                    'UPDATE whatsapp_recordatorios SET telefono_destino = ?, plantilla = ?, variables_json = ?, updated_at = NOW() WHERE id = ?',
+                    array($telefono, $plantilla, $variablesJson, (int)$existing['id'])
+                );
+                return;
+            }
+            $resetRetries = ($estado === self::ESTADO_PENDIENTE && $cur !== self::ESTADO_PENDIENTE);
             Database::execute(
                 'UPDATE whatsapp_recordatorios SET paciente_id = ?, estado = ?, telefono_destino = ?, plantilla = ?, ' .
-                'variables_json = ?, fecha_programada = ?, error_codigo = ?, error_motivo = ?, updated_at = NOW() WHERE id = ?',
-                array($pacienteId, $estado, $telefono, $plantilla, $variablesJson, $progStr, $cod, $mot, (int)$existing['id'])
+                'variables_json = ?, fecha_programada = ?, error_codigo = ?, error_motivo = ?, locked_at = NULL, ' .
+                ($resetRetries ? 'intentos = 0, proximo_reintento = NULL, ' : '') .
+                'updated_at = NOW() WHERE id = ?',
+                array($pacienteId, $estado, $telefono, $plantilla, $variablesJson, $progStr, $cod, self::truncate($mot, 255), (int)$existing['id'])
             );
+            if ($cur !== $estado) {
+                self::logEvent($existing['id'], $estado, "Estado recalculado: $cur -> $estado" . ($cod ? " ($cod)" : ''));
+            }
             return;
         }
 
         $newId = Database::insert(
             'INSERT INTO whatsapp_recordatorios (turno_id, paciente_id, tipo, estado, telefono_destino, plantilla, variables_json, fecha_programada, error_codigo, error_motivo, created_at, updated_at) ' .
             'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
-            array($turnoId, $pacienteId, $tipo, $estado, $telefono, $plantilla, $variablesJson, $progStr, $cod, $mot)
+            array($turnoId, $pacienteId, $tipo, $estado, $telefono, $plantilla, $variablesJson, $progStr, $cod, self::truncate($mot, 255))
         );
         self::logEvent($newId, 'creado', "Recordatorio creado con estado inicial: $estado");
+    }
+
+    /**
+     * Compara fecha y hora del turno (posiciones 1 y 2 de las variables de plantilla).
+     */
+    private static function fechaTurnoCambio($oldJson, $newJson)
+    {
+        $old = json_decode((string)$oldJson, true);
+        $new = json_decode((string)$newJson, true);
+        if (!is_array($old) || !is_array($new) || !isset($old[1], $old[2], $new[1], $new[2])) {
+            return false;
+        }
+        return $old[1] !== $new[1] || $old[2] !== $new[2];
+    }
+
+    private static function fechaTurnoTexto($json)
+    {
+        $v = json_decode((string)$json, true);
+        return (is_array($v) && isset($v[1], $v[2])) ? $v[1] . ' ' . $v[2] : '?';
     }
 
     public static function sendReminder($reminderId, $enviadoPor = null, $origen = 'automatico', $bypassTimeCheck = false)
@@ -243,17 +310,24 @@ class ReminderService
             return array('ok' => false, 'codigo' => 'YA_ENVIADO', 'motivo' => 'El recordatorio ya fue enviado a este paciente');
         }
 
+        // El envío manual permite reintentar un fallido sin esperar el backoff; el automático lo respeta.
+        $fallidoCond = ($origen === 'automatico')
+            ? "(estado = 'fallido' AND proximo_reintento <= NOW())"
+            : "estado = 'fallido'";
         $locked = Database::execute(
             "UPDATE whatsapp_recordatorios SET estado = 'en_proceso', locked_at = NOW(), updated_at = NOW() " .
-            "WHERE id = ? AND (estado = 'pendiente' OR (estado = 'fallido' AND proximo_reintento <= NOW()))",
+            "WHERE id = ? AND (estado = 'pendiente' OR $fallidoCond)",
             array((int)$rem['id'])
         );
         if ($locked <= 0) {
-            return array('ok' => false, 'codigo' => 'EN_PROCESO', 'motivo' => 'El recordatorio ya se encuentra en proceso de envío');
+            if ($rem['estado'] === 'en_proceso') {
+                return array('ok' => false, 'codigo' => 'EN_PROCESO', 'motivo' => 'El recordatorio ya se encuentra en proceso de envío');
+            }
+            return array('ok' => false, 'codigo' => 'NO_ENVIABLE', 'motivo' => 'El recordatorio no está en un estado enviable (' . $rem['estado'] . ')');
         }
 
         $turno = Database::fetchOne('SELECT * FROM reservation WHERE id = ? LIMIT 1', array((int)$rem['turno_id']));
-        if (!$turno || (int)$turno['status_id'] === 4 || (int)$turno['payment_id'] === 3 || strtoupper((string)$turno['sick']) === 'ANULADO') {
+        if (!$turno || self::isTurnoCancelado($turno)) {
             self::markFailed($rem['id'], 'TURNO_CANCELADO', ErrorCatalog::getText('TURNO_CANCELADO'), '', false);
             return array('ok' => false, 'codigo' => 'TURNO_CANCELADO', 'motivo' => ErrorCatalog::getText('TURNO_CANCELADO'));
         }
@@ -281,15 +355,14 @@ class ReminderService
             return array('ok' => false, 'codigo' => 'AUN_NO_PROGRAMADO', 'motivo' => 'Aún no es la hora programada para el envío');
         }
 
-        $variables = !empty($rem['variables_json']) ? json_decode($rem['variables_json'], true) : array();
-        if (empty($variables)) {
-            $variables = array(
-                self::extractFirstName($pacient['name']),
-                date('d/m/Y', $turnoTs),
-                date('H:i', $turnoTs),
-                !empty($config['nombre_centro']) ? $config['nombre_centro'] : 'SIMA',
-            );
-        }
+        // Variables recalculadas siempre desde el turno actual: si fue reprogramado, el paciente
+        // recibe la fecha/hora vigente y no la guardada al generar el recordatorio.
+        $variables = array(
+            self::extractFirstName($pacient['name']),
+            date('d/m/Y', $turnoTs),
+            date('H:i', $turnoTs),
+            !empty($config['nombre_centro']) ? $config['nombre_centro'] : 'SIMA',
+        );
 
         $idioma = !empty($config['plantilla_idioma']) ? $config['plantilla_idioma'] : 'es_AR';
         $client = new CloudApiClient($config['phone_number_id'], $config['access_token'], $config['api_version']);
@@ -297,9 +370,10 @@ class ReminderService
 
         if ($res['ok']) {
             Database::execute(
-                "UPDATE whatsapp_recordatorios SET estado = 'enviado', wa_message_id = ?, fecha_envio = NOW(), intentos = intentos + 1, " .
-                "origen_envio = ?, enviado_por = ?, error_codigo = NULL, error_motivo = NULL, error_detalle = NULL, locked_at = NULL, updated_at = NOW() WHERE id = ?",
-                array($res['wa_message_id'], $origen, $enviadoPor ? (int)$enviadoPor : null, (int)$rem['id'])
+                "UPDATE whatsapp_recordatorios SET estado = 'enviado', wa_message_id = ?, fecha_envio = NOW(), intentos = LEAST(intentos + 1, 127), " .
+                "origen_envio = ?, enviado_por = ?, variables_json = ?, error_codigo = NULL, error_motivo = NULL, error_detalle = NULL, " .
+                "proximo_reintento = NULL, locked_at = NULL, updated_at = NOW() WHERE id = ?",
+                array($res['wa_message_id'], $origen, $enviadoPor ? (int)$enviadoPor : null, json_encode($variables), (int)$rem['id'])
             );
             self::logEvent($rem['id'], 'enviado', 'Mensaje enviado a WhatsApp. ID: ' . $res['wa_message_id'] . " (Origen: $origen)", $enviadoPor);
             return array('ok' => true, 'wa_message_id' => $res['wa_message_id']);
@@ -319,7 +393,9 @@ class ReminderService
     public static function markFailed($id, $errorCode, $errorReason, $errorDetail = '', $isTransient = false, $delaySeconds = 300, $maxRetries = 3)
     {
         $row = Database::fetchOne('SELECT intentos FROM whatsapp_recordatorios WHERE id = ? LIMIT 1', array((int)$id));
-        $attempts = $row ? ((int)$row['intentos'] + 1) : 1;
+        $attempts = min(127, $row ? ((int)$row['intentos'] + 1) : 1);
+        $errorCode = self::truncate($errorCode, 30);
+        $errorReason = self::truncate($errorReason, 255);
 
         if ($isTransient && $attempts < $maxRetries) {
             $delay = (int)($delaySeconds * pow(2, max(0, $attempts - 1)));
@@ -369,8 +445,8 @@ class ReminderService
             $code = $errorCode ?: 'ERROR_WHATSAPP';
             $reason = $errorReason ?: ErrorCatalog::getText($code);
             Database::execute(
-                "UPDATE whatsapp_recordatorios SET estado = 'fallido', error_codigo = ?, error_motivo = ?, error_detalle = ?, updated_at = NOW() WHERE id = ?",
-                array($code, $reason, (string)$errorDetail, (int)$rem['id'])
+                "UPDATE whatsapp_recordatorios SET estado = 'fallido', error_codigo = ?, error_motivo = ?, error_detalle = ?, proximo_reintento = NULL, updated_at = NOW() WHERE id = ?",
+                array(self::truncate($code, 30), self::truncate($reason, 255), (string)$errorDetail, (int)$rem['id'])
             );
             self::logEvent($rem['id'], 'fallido', "Rechazado por WhatsApp tras envío: $code - $reason");
             return true;
@@ -392,11 +468,19 @@ class ReminderService
 
     public static function handleIncomingOptOut($fromPhone, $cleanText)
     {
-        $pacient = Database::fetchOne('SELECT id FROM pacient WHERE telefono_whatsapp = ? LIMIT 1', array($fromPhone));
-        if (!$pacient) {
+        // Un mismo celular puede estar asociado a varios pacientes (p. ej. familiares): revocar a todos
+        $pacients = Database::fetchAll('SELECT id FROM pacient WHERE telefono_whatsapp = ?', array($fromPhone));
+        if (empty($pacients)) {
             return false;
         }
-        $pid = (int)$pacient['id'];
+        foreach ($pacients as $p) {
+            self::revokeConsent((int)$p['id'], $fromPhone, $cleanText);
+        }
+        return true;
+    }
+
+    private static function revokeConsent($pid, $fromPhone, $cleanText)
+    {
         Database::execute('UPDATE pacient SET acepta_whatsapp = 0, wa_fecha_revocacion = NOW() WHERE id = ?', array($pid));
 
         $pending = Database::fetchAll(
@@ -412,7 +496,6 @@ class ReminderService
             self::logEvent($row['id'], 'cancelado', $motivo);
         }
         self::logConsent($pid, 'revoco', $fromPhone, 'whatsapp_baja', null);
-        return true;
     }
 
     public static function generateUpcomingReminders($daysAhead = 4)
@@ -420,7 +503,7 @@ class ReminderService
         $rows = Database::fetchAll(
             'SELECT id FROM reservation WHERE status_id != 4 AND payment_id != 3 ' .
             'AND date_at >= CURDATE() AND date_at <= DATE_ADD(CURDATE(), INTERVAL ? DAY) ' .
-            'AND LENGTH(date_at) = 10 ORDER BY date_at ASC, time_at ASC LIMIT 200',
+            'AND LENGTH(date_at) = 10 ORDER BY date_at ASC, time_at ASC LIMIT 5000',
             array((int)$daysAhead)
         );
         foreach ($rows as $row) {
@@ -445,15 +528,38 @@ class ReminderService
 
         self::generateUpcomingReminders(4);
 
-        $rows = Database::fetchAll(
-            "SELECT id FROM whatsapp_recordatorios WHERE (estado = 'pendiente' AND fecha_programada <= NOW()) " .
-            "OR (estado = 'fallido' AND proximo_reintento <= NOW()) ORDER BY fecha_programada ASC LIMIT " . (int)$batchLimit
-        );
+        $dueSql = "SELECT id, turno_id FROM whatsapp_recordatorios WHERE (estado = 'pendiente' AND fecha_programada <= NOW()) " .
+            "OR (estado = 'fallido' AND proximo_reintento <= NOW()) ORDER BY fecha_programada ASC LIMIT " . (int)$batchLimit;
+
+        // Re-sincronizar los turnos de los recordatorios a punto de enviarse (aunque estén fuera de la
+        // ventana de 4 días): si el turno se reprogramó en el SIMA, se corrige la fecha programada antes de enviar.
+        $turnosIds = array();
+        foreach (Database::fetchAll($dueSql) as $due) {
+            $turnosIds[(int)$due['turno_id']] = true;
+        }
+        foreach (array_keys($turnosIds) as $tid) {
+            try {
+                self::generateForTurno($tid);
+            } catch (\Throwable $e) {
+                // Continúa: el envío vuelve a validar el turno
+            }
+        }
+
+        $rows = Database::fetchAll($dueSql);
 
         $enviados = 0;
         $fallidos = 0;
         foreach ($rows as $row) {
-            $res = self::sendReminder((int)$row['id'], null, 'automatico');
+            try {
+                $res = self::sendReminder((int)$row['id'], null, 'automatico');
+            } catch (\Throwable $e) {
+                // Una fila con error no debe bloquear al resto de la cola
+                try {
+                    self::markFailed((int)$row['id'], 'ERROR_INTERNO', 'Error interno al procesar el envío', $e->getMessage(), false);
+                } catch (\Throwable $ignored) {
+                }
+                $res = array('ok' => false);
+            }
             if ($res['ok']) {
                 $enviados++;
             } else {

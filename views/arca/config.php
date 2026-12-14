@@ -163,7 +163,7 @@ use App\Core\View;
                         </select>
                     </div>
                 </div>
-                <div class="form-group"><label class="col-sm-3 control-label">Umbral Consumidor Final ($)</label><div class="col-sm-4"><input type="number" name="umbral_consumidor_final" class="form-control input-sm" value="<?php echo View::e($config['umbral_consumidor_final']); ?>"></div></div>
+                <div class="form-group"><label class="col-sm-3 control-label">Umbral Consumidor Final ($)</label><div class="col-sm-4"><input type="number" name="umbral_consumidor_final" class="form-control input-sm" min="1" value="<?php echo View::e($config['umbral_consumidor_final']); ?>"><span class="help-block small">Valor vigente según RG 5700/2025 (desde 29/05/2025): $ 10.000.000. Se exige DNI para importes iguales o superiores.</span></div></div>
                 <div class="form-group"><label class="col-sm-3 control-label">SMTP Host / Puerto / Secure</label>
                     <div class="col-sm-3"><input type="text" name="email_smtp_host" class="form-control input-sm" value="<?php echo View::e($config['email_smtp_host']); ?>"></div>
                     <div class="col-sm-2"><input type="text" name="email_smtp_port" class="form-control input-sm" value="<?php echo View::e($config['email_smtp_port']); ?>"></div>
@@ -238,6 +238,9 @@ $(function(){
         }, 'json').fail(showAjaxError);
     });
     $('#btnGenCsr').on('click', function(){
+        <?php if ($certificado && !empty($certificado['certificado_pem'])): ?>
+        if (!confirm('Ya existe un certificado activo. Generar un nuevo CSR reemplaza la clave privada y el certificado actual dejará de funcionar hasta subir el nuevo .crt desde ARCA. ¿Continuar?')) { return; }
+        <?php endif; ?>
         $.post('<?php echo View::url('/arca/config/csr'); ?>', {emisor_id: $('#emisor_id').val(), ambiente: $('#emisor_ambiente').val()}, function(r){
             if (r.ok) { $('#csr_output').val(r.csr_pem); alert(r.message); } else { alert(r.error); }
         }, 'json').fail(showAjaxError);
@@ -269,8 +272,8 @@ $(function(){
     $('#btnTestArca').on('click', function(){
         $.post('<?php echo View::url('/arca/config/test'); ?>', {}, function(r){
             $('#diagArcaRes').html(r.ok
-                ? '<div class="alert alert-success"><b>OK:</b> ' + r.message + ' (App: ' + r.app_server + ', DB: ' + r.db_server + ', Auth: ' + r.auth_server + ', TA vto: ' + r.ta_vence + ')</div>'
-                : '<div class="alert alert-danger">' + r.error + '</div>');
+                ? '<div class="alert alert-success"><b>OK:</b> ' + escHtml(r.message) + ' (App: ' + escHtml(r.app_server) + ', DB: ' + escHtml(r.db_server) + ', Auth: ' + escHtml(r.auth_server) + ', TA vto: ' + escHtml(r.ta_vence) + ')</div>'
+                : '<div class="alert alert-danger">' + escHtml(r.error || 'Error de conexión') + '</div>');
         }, 'json').fail(showAjaxError);
     });
     $('#btnTestEmail').on('click', function(){

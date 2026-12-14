@@ -34,9 +34,63 @@ class RoleModel
         }, $rows);
     }
 
+    /**
+     * Claves de permiso de un conjunto de roles.
+     */
+    public static function getPermissionKeysForRoles(array $roleIds)
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $roleIds), function ($v) {
+            return $v > 0;
+        })));
+        if (empty($ids)) {
+            return array();
+        }
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $rows = Database::fetchAll(
+            'SELECT DISTINCT p.clave FROM sys_role_permissions rp JOIN sys_permissions p ON p.id = rp.permission_id ' .
+            'WHERE rp.role_id IN (' . $ph . ')',
+            $ids
+        );
+        return array_map(function ($r) {
+            return $r['clave'];
+        }, $rows);
+    }
+
+    /**
+     * Claves de permiso correspondientes a un conjunto de IDs de permiso.
+     */
+    public static function permissionKeysByIds(array $permissionIds)
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $permissionIds), function ($v) {
+            return $v > 0;
+        })));
+        if (empty($ids)) {
+            return array();
+        }
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        $rows = Database::fetchAll('SELECT clave FROM sys_permissions WHERE id IN (' . $ph . ')', $ids);
+        return array_map(function ($r) {
+            return $r['clave'];
+        }, $rows);
+    }
+
+    public static function allPermissionIds()
+    {
+        return array_map(function ($r) {
+            return (int)$r['id'];
+        }, Database::fetchAll('SELECT id FROM sys_permissions'));
+    }
+
     public static function create(array $data, array $permissionIds)
     {
-        $slug = self::normalizeSlug($data['slug'] ?: $data['nombre']);
+        return Database::transaction(function () use ($data, $permissionIds) {
+            return RoleModel::createInTx($data, $permissionIds);
+        });
+    }
+
+    private static function createInTx(array $data, array $permissionIds)
+    {
+        $slug = self::normalizeSlug($data['slug'] !== '' ? $data['slug'] : $data['nombre']);
         $newId = Database::insert(
             'INSERT INTO sys_roles (slug, nombre, descripcion, es_sistema, activo, created_at, updated_at) VALUES (?, ?, ?, 0, ?, NOW(), NOW())',
             array(
@@ -51,6 +105,13 @@ class RoleModel
     }
 
     public static function update($id, array $data, array $permissionIds)
+    {
+        Database::transaction(function () use ($id, $data, $permissionIds) {
+            RoleModel::updateInTx($id, $data, $permissionIds);
+        });
+    }
+
+    private static function updateInTx($id, array $data, array $permissionIds)
     {
         $rid = (int)$id;
         Database::execute(

@@ -188,10 +188,10 @@ $(function(){
         $.get('<?php echo View::url('/arca/comprobantes/detalle'); ?>', {id: $(this).data('id')}, function(r){
             if (!r.ok) return alert(r.error);
             $('#det_titulo').text(r.tipo_nombre + ' ' + r.numero_completo);
-            var h = '<p><b>Receptor:</b> '+r.receptor_nombre+' ('+r.receptor_doc+') | <b>CAE:</b> '+r.cae+' | <b>Total:</b> $ '+r.imp_total+'</p>';
-            h += '<p><b>Observaciones:</b> '+r.observaciones+' | <b>Error:</b> '+r.error_motivo+'</p>';
+            var h = '<p><b>Receptor:</b> '+escHtml(r.receptor_nombre)+' ('+escHtml(r.receptor_doc)+') | <b>CAE:</b> '+escHtml(r.cae)+' | <b>Total:</b> $ '+escHtml(r.imp_total)+'</p>';
+            h += '<p><b>Observaciones:</b> '+escHtml(r.observaciones)+' | <b>Error:</b> '+escHtml(r.error_motivo)+'</p>';
             h += '<h5>Eventos</h5><table class="table table-condensed table-bordered"><tr><th>Fecha</th><th>Evento</th><th>Detalle</th><th>Usuario</th></tr>';
-            $.each(r.eventos, function(_, e){ h += '<tr><td>'+e.created_at+'</td><td>'+e.evento+'</td><td>'+e.detalle+'</td><td>'+e.usuario+'</td></tr>'; });
+            $.each(r.eventos, function(_, e){ h += '<tr><td>'+escHtml(e.created_at)+'</td><td>'+escHtml(e.evento)+'</td><td>'+escHtml(e.detalle)+'</td><td>'+escHtml(e.usuario)+'</td></tr>'; });
             h += '</table>';
             $('#det_body').html(h);
             $('#modalCbteDet').modal('show');

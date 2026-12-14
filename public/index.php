@@ -22,9 +22,36 @@ if (Env::get('APP_DEBUG', 'false') === 'true') {
     error_reporting(E_ALL);
     ini_set('display_errors', '1');
 } else {
-    error_reporting(E_ALL & ~E_DEPRECATED & ~E_STRICT);
+    error_reporting(E_ALL & ~E_DEPRECATED);
     ini_set('display_errors', '0');
 }
+
+// Manejador global: registra la excepción y muestra un error genérico (sin filtrar detalles en producción)
+set_exception_handler(function ($e) {
+    $logDir = dirname(__DIR__) . '/storage/logs';
+    if (is_dir($logDir) || @mkdir($logDir, 0750, true)) {
+        @error_log('[' . date('Y-m-d H:i:s') . '] ' . get_class($e) . ': ' . $e->getMessage() . ' en ' .
+            $e->getFile() . ':' . $e->getLine() . "\n" . $e->getTraceAsString() . "\n", 3, $logDir . '/app.log');
+    }
+    if (!headers_sent()) {
+        http_response_code(500);
+    }
+    $debug = Env::get('APP_DEBUG', 'false') === 'true';
+    $accept = isset($_SERVER['HTTP_ACCEPT']) ? (string)$_SERVER['HTTP_ACCEPT'] : '';
+    $isAjax = (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest')
+        || strpos($accept, 'application/json') !== false;
+    $msg = $debug ? $e->getMessage() : 'Ocurrió un error interno. Intente nuevamente o contacte al administrador.';
+    if ($isAjax) {
+        if (!headers_sent()) {
+            header('Content-Type: application/json; charset=utf-8');
+        }
+        echo json_encode(array('ok' => false, 'error' => $msg));
+    } else {
+        echo '<!DOCTYPE html><meta charset="utf-8"><title>Error</title><div style="font-family:sans-serif;padding:2em">' .
+            '<h3>Error interno</h3><p>' . htmlspecialchars($msg, ENT_QUOTES, 'UTF-8') . '</p>' .
+            ($debug ? '<pre>' . htmlspecialchars($e->getTraceAsString(), ENT_QUOTES, 'UTF-8') . '</pre>' : '') . '</div>';
+    }
+});
 
 Session::start();
 
@@ -33,12 +60,12 @@ $router = new Router();
 // Autenticación
 $router->get('/login', array(AuthController::class, 'showLogin'));
 $router->post('/login', array(AuthController::class, 'login'));
-$router->get('/logout', array(AuthController::class, 'logout'), array('auth' => true));
+$router->post('/logout', array(AuthController::class, 'logout'), array('auth' => true));
 $router->get('/perfil/password', array(AuthController::class, 'showChangePassword'), array('auth' => true));
 $router->post('/perfil/password', array(AuthController::class, 'changePassword'), array('auth' => true));
 
 // Panel principal
-$router->get('/', array(DashboardController::class, 'index'), array('auth' => true));
+$router->get('/', array(DashboardController::class, 'index'), array('auth' => true, 'permission' => 'dashboard.view'));
 
 // Gestión de Usuarios y Roles (RBAC)
 $router->get('/usuarios', array(UserController::class, 'index'), array('auth' => true, 'permission' => 'users.view'));

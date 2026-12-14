@@ -57,6 +57,21 @@ class ArcaService
         return 'https://www.afip.gob.ar/fe/qr/?p=' . base64_encode(json_encode($qrData));
     }
 
+    /**
+     * Opciones TLS para los web services de ARCA. Verificación activa por defecto
+     * (usa curl.cainfo de php.ini); ARCA_SSL_VERIFY=false solo como último recurso temporal.
+     */
+    public static function applySslOptions($ch)
+    {
+        $verify = strtolower((string)\App\Core\Env::get('ARCA_SSL_VERIFY', 'true')) !== 'false';
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, $verify);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $verify ? 2 : 0);
+        $caFile = \App\Core\Env::get('ARCA_CA_FILE');
+        if ($verify && !empty($caFile)) {
+            curl_setopt($ch, CURLOPT_CAINFO, $caFile);
+        }
+    }
+
     public static function getComprobanteById($id)
     {
         return Database::fetchOne('SELECT * FROM arca_comprobantes WHERE id = ? LIMIT 1', array((int)$id));
@@ -65,7 +80,7 @@ class ArcaService
     public static function getVigenteByConsultaId($consultaId)
     {
         return Database::fetchOne(
-            "SELECT * FROM arca_comprobantes WHERE consulta_id = ? AND estado = 'autorizada' AND anulado = 0 LIMIT 1",
+            "SELECT * FROM arca_comprobantes WHERE consulta_id = ? AND tipo_cbte IN (1, 6, 11) AND estado = 'autorizada' AND anulado = 0 LIMIT 1",
             array((int)$consultaId)
         );
     }
@@ -233,7 +248,7 @@ class ArcaService
         }
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
         $rows = Database::fetchAll(
-            "SELECT * FROM arca_comprobantes WHERE consulta_id IN ($placeholders) ORDER BY id DESC",
+            "SELECT * FROM arca_comprobantes WHERE consulta_id IN ($placeholders) AND tipo_cbte IN (1, 6, 11) ORDER BY id DESC",
             $ids
         );
         $map = array();
@@ -344,9 +359,9 @@ class ArcaService
         }
 
         $docNro = preg_replace('/[^0-9]/', '', (string)$paciente['no']);
-        $umbralCf = (float)ConfigService::get('umbral_consumidor_final', 191624);
-        if ($docNro === '' && $importeTotal > $umbralCf) {
-            throw new \Exception('Para importes superiores a $ ' . number_format($umbralCf, 2, ',', '.') . ', el DNI del paciente es obligatorio (RN-08).');
+        $umbralCf = ConfigService::getUmbralConsumidorFinal();
+        if ($docNro === '' && ConfigService::requiereIdentificacion($importeTotal)) {
+            throw new \Exception('Para importes de $ ' . number_format($umbralCf, 2, ',', '.') . ' o superiores, el DNI del paciente es obligatorio (RN-08).');
         }
 
         $ambiente = ConfigService::get('ambiente', 'homologacion');
@@ -364,11 +379,16 @@ class ArcaService
             $puntoVenta = $pvDef ? (int)$pvDef['numero'] : 1;
         }
 
+        $esMonotributo = (isset($emisor['condicion_iva']) && $emisor['condicion_iva'] === 'monotributo');
         $alicuotaIvaId = isset($post['alicuota_iva_id']) ? (int)$post['alicuota_iva_id'] : (!empty($cfgCat['alicuota_iva_id']) ? (int)$cfgCat['alicuota_iva_id'] : 3);
         $impNeto = 0.0;
         $impIva = 0.0;
         $impExento = 0.0;
-        if ($alicuotaIvaId === 5) {
+        if ($esMonotributo) {
+            // Factura C: sin discriminación de IVA, el total va íntegro como neto
+            $alicuotaIvaId = 3;
+            $impNeto = $importeTotal;
+        } elseif ($alicuotaIvaId === 5) {
             $impNeto = round($importeTotal / 1.21, 2);
             $impIva = round($importeTotal - $impNeto, 2);
         } elseif ($alicuotaIvaId === 4) {
@@ -379,7 +399,20 @@ class ArcaService
         }
 
         $fechaCbte = !empty($post['fecha_cbte']) ? trim((string)$post['fecha_cbte']) : date('Y-m-d');
-        $receptorEmail = trim(!empty($paciente['email']) ? $paciente['email'] : (isset($post['receptor_email']) ? $post['receptor_email'] : ''));
+        $fdt = \DateTime::createFromFormat('Y-m-d', $fechaCbte);
+        if (!$fdt || $fdt->format('Y-m-d') !== $fechaCbte) {
+            throw new \Exception('La fecha del comprobante no es válida (formato AAAA-MM-DD).');
+        }
+        // Prioridad al email cargado por el operador en el modal, si es válido
+        $postEmail = isset($post['receptor_email']) ? trim((string)$post['receptor_email']) : '';
+        $receptorEmail = ($postEmail !== '' && filter_var($postEmail, FILTER_VALIDATE_EMAIL))
+            ? $postEmail
+            : trim(!empty($paciente['email']) ? (string)$paciente['email'] : '');
+        // DNI (96) o CUIT/CUIL (80) según cantidad de dígitos
+        $docTipo = 99;
+        if ($docNro !== '') {
+            $docTipo = (strlen($docNro) === 11) ? 80 : 96;
+        }
 
         $cbteData = array(
             'consulta_id'          => (int)$consultaId,
@@ -388,14 +421,14 @@ class ArcaService
             'emisor_id'            => (int)$emisor['id'],
             'ambiente'             => $ambiente,
             'punto_venta'          => $puntoVenta,
-            'tipo_cbte'            => 6,
-            'letra'                => 'B',
+            'tipo_cbte'            => $esMonotributo ? 11 : 6,
+            'letra'                => $esMonotributo ? 'C' : 'B',
             'concepto'             => 2,
             'fecha_cbte'           => $fechaCbte,
             'fch_serv_desde'       => $consulta['date_at'],
             'fch_serv_hasta'       => $consulta['date_at'],
             'fch_vto_pago'         => $fechaCbte,
-            'receptor_doc_tipo'    => ($docNro !== '' ? 96 : 99),
+            'receptor_doc_tipo'    => $docTipo,
             'receptor_doc_nro'     => ($docNro !== '' ? $docNro : '0'),
             'receptor_nombre'      => trim($paciente['lastname'] . ' ' . $paciente['name']),
             'receptor_cond_iva'    => 5,
@@ -419,22 +452,39 @@ class ArcaService
             'precio_unitario' => $importeTotal,
             'alicuota_iva_id' => $alicuotaIvaId,
             'importe_neto'    => ($alicuotaIvaId === 3) ? $importeTotal : $impNeto,
+            // (para Factura C, $alicuotaIvaId se fuerza a 3 y $impIva = 0)
             'importe_iva'     => $impIva,
             'importe_total'   => $importeTotal,
         );
 
         $wsfe = new WsfeClient($emisor, $ambiente);
         $autorizada = $wsfe->solicitarCae($cbteData, array($item));
-        PdfService::generar((int)$autorizada['id']);
+
+        // A partir de acá el comprobante YA tiene CAE: los errores posteriores no deben informarse como fallo de emisión
+        $advertencias = array();
+        try {
+            PdfService::generar((int)$autorizada['id']);
+        } catch (\Throwable $e) {
+            $advertencias[] = 'El comprobante fue autorizado pero no se pudo generar el PDF: ' . $e->getMessage();
+            self::logEvento($autorizada['id'], 'pdf_error', 'Error al generar PDF: ' . $e->getMessage());
+        }
 
         $canal = !empty($post['canal_envio']) ? trim((string)$post['canal_envio']) : 'ambos';
         $destinos = array(
             'email'    => $receptorEmail,
             'whatsapp' => !empty($post['receptor_telefono']) ? trim((string)$post['receptor_telefono']) : ($paciente['telefono_whatsapp'] ?: $paciente['phone']),
         );
-        $envios = ($canal !== 'ninguno') ? DispatchService::enviar($autorizada, $canal, $destinos, 'automatico', $userId) : null;
+        $envios = null;
+        if ($canal !== 'ninguno') {
+            try {
+                $envios = DispatchService::enviar($autorizada, $canal, $destinos, 'automatico', $userId);
+            } catch (\Throwable $e) {
+                $advertencias[] = 'El comprobante fue autorizado pero falló el envío: ' . $e->getMessage();
+                self::logEvento($autorizada['id'], 'fallido', 'Error en envío posterior a la autorización: ' . $e->getMessage());
+            }
+        }
 
-        return array('comprobante' => self::getComprobanteById((int)$autorizada['id']), 'envios' => $envios);
+        return array('comprobante' => self::getComprobanteById((int)$autorizada['id']), 'envios' => $envios, 'advertencias' => $advertencias);
     }
 
     public static function anularConNotaCredito($comprobanteId, $motivo, $notificar, $userId)
@@ -443,6 +493,21 @@ class ArcaService
             throw new \Exception('El motivo de anulación debe tener al menos 10 caracteres explicativos.');
         }
 
+        // Lock por comprobante: evita emitir dos Notas de Crédito ante doble envío
+        $lockKey = 'arca_anular_' . (int)$comprobanteId;
+        $lockRow = Database::fetchOne('SELECT GET_LOCK(?, 0) AS l', array($lockKey));
+        if (!$lockRow || (int)$lockRow['l'] !== 1) {
+            throw new \Exception('Ya hay una anulación en curso para este comprobante.');
+        }
+        try {
+            return self::anularConNotaCreditoLocked($comprobanteId, $motivo, $notificar, $userId);
+        } finally {
+            Database::fetchOne('SELECT RELEASE_LOCK(?)', array($lockKey));
+        }
+    }
+
+    private static function anularConNotaCreditoLocked($comprobanteId, $motivo, $notificar, $userId)
+    {
         $orig = self::getComprobanteById($comprobanteId);
         if (!$orig) {
             throw new \Exception('Comprobante no encontrado.');
@@ -502,10 +567,13 @@ class ArcaService
 
         self::logEvento($orig['id'], 'anulado', 'Anulado con NC ' . self::numeroCompleto($ncAut) . '. Motivo: ' . $motivo, null, $userId);
         self::logEvento($ncAut['id'], 'autorizado', 'NC emitida en anulación de ' . self::numeroCompleto($orig), null, $userId);
-        PdfService::generar((int)$ncAut['id']);
-
-        if ($notificar && !empty($orig['receptor_email'])) {
-            DispatchService::enviar($ncAut, 'email', array('email' => $orig['receptor_email']), 'manual', $userId);
+        try {
+            PdfService::generar((int)$ncAut['id']);
+            if ($notificar && !empty($orig['receptor_email'])) {
+                DispatchService::enviar($ncAut, 'email', array('email' => $orig['receptor_email']), 'manual', $userId);
+            }
+        } catch (\Throwable $e) {
+            self::logEvento($ncAut['id'], 'fallido', 'NC autorizada; error posterior en PDF/envío: ' . $e->getMessage(), null, $userId);
         }
         return $ncAut;
     }
@@ -541,8 +609,10 @@ class ArcaService
         $reintentos = 0;
 
         $timeouts = Database::fetchAll(
-            "SELECT * FROM arca_comprobantes WHERE (estado = 'error' OR (estado = 'en_proceso' AND locked_at < DATE_SUB(NOW(), INTERVAL 10 MINUTE))) " .
-            'AND numero IS NOT NULL AND numero > 0 LIMIT 10'
+            "SELECT * FROM arca_comprobantes WHERE (estado = 'error' OR (estado = 'en_proceso' AND locked_at < ?)) " .
+            'AND numero IS NOT NULL AND numero > 0 AND intentos < 20 AND (proximo_reintento IS NULL OR proximo_reintento <= ?) ' .
+            'ORDER BY id ASC LIMIT 10',
+            array(date('Y-m-d H:i:s', time() - 600), date('Y-m-d H:i:s'))
         );
         foreach ($timeouts as $cbte) {
             $emisor = ConfigService::getEmisorById((int)$cbte['emisor_id']);
@@ -556,14 +626,24 @@ class ArcaService
                     self::updateComprobanteAuth($cbte['id'], $cons['cae'], $cons['cae_vto'], 'Comprobante confirmado por cron.');
                     self::logEvento($cbte['id'], 'autorizado', 'Autorizado verificado por cron. CAE: ' . $cons['cae']);
                     $verificados++;
+                    continue;
                 }
             } catch (\Throwable $e) {
                 // Continuar con el resto
             }
+            // Backoff para que registros sin resolver no acaparen el cron
+            $n = (int)$cbte['intentos'] + 1;
+            Database::execute(
+                'UPDATE arca_comprobantes SET intentos = LEAST(?, 127), proximo_reintento = ? WHERE id = ?',
+                array($n, date('Y-m-d H:i:s', time() + min(3600, 300 * $n)), (int)$cbte['id'])
+            );
         }
 
         $envios = Database::fetchAll(
-            "SELECT * FROM arca_envios WHERE estado = 'fallido' AND intentos < 3 AND (proximo_reintento IS NULL OR proximo_reintento <= NOW()) LIMIT 10"
+            "SELECT * FROM arca_envios WHERE estado = 'fallido' AND intentos < 3 AND (proximo_reintento IS NULL OR proximo_reintento <= NOW()) " .
+            "AND destino NOT IN ('SIN_EMAIL', 'SIN_TELEFONO') " .
+            "AND (error_codigo IS NULL OR error_codigo NOT IN ('EMAIL_SIN_DESTINO', 'WA_SIN_CONSENTIMIENTO', 'WA_TELEFONO_INVALIDO')) " .
+            'ORDER BY id ASC LIMIT 10'
         );
         foreach ($envios as $env) {
             $cbte = self::getComprobanteById((int)$env['comprobante_id']);
@@ -575,7 +655,26 @@ class ArcaService
                 'UPDATE arca_envios SET intentos = ?, proximo_reintento = DATE_ADD(NOW(), INTERVAL ? SECOND), updated_at = NOW() WHERE id = ?',
                 array($intentos, $intentos * 300, (int)$env['id'])
             );
-            $res = DispatchService::enviar($cbte, $env['canal'], array($env['canal'] => $env['destino']), 'automatico');
+            try {
+                $res = DispatchService::enviar($cbte, $env['canal'], array($env['canal'] => $env['destino']), 'automatico');
+            } catch (\Throwable $e) {
+                $res = array();
+            }
+            // El reintento genera una fila nueva: la original queda cerrada para no reintentarse otra vez,
+            // y la nueva hereda el contador para respetar el máximo de intentos.
+            Database::execute("UPDATE arca_envios SET estado = 'reintentado', updated_at = NOW() WHERE id = ?", array((int)$env['id']));
+            $nuevoId = isset($res[$env['canal']]['envio_id']) ? (int)$res[$env['canal']]['envio_id'] : 0;
+            if ($nuevoId === 0) {
+                $last = Database::fetchOne('SELECT id FROM arca_envios WHERE comprobante_id = ? AND canal = ? AND id > ? ORDER BY id DESC LIMIT 1',
+                    array((int)$env['comprobante_id'], $env['canal'], (int)$env['id']));
+                $nuevoId = $last ? (int)$last['id'] : 0;
+            }
+            if ($nuevoId > 0) {
+                Database::execute(
+                    'UPDATE arca_envios SET intentos = ?, proximo_reintento = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE id = ?',
+                    array($intentos, $intentos * 300, $nuevoId)
+                );
+            }
             if (!empty($res[$env['canal']]['ok'])) {
                 $reintentos++;
             }

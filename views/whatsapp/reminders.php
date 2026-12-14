@@ -228,7 +228,7 @@ $(function(){
             $('#dtl_turno').text(d.turno_fecha + ' ' + d.turno_hora); $('#dtl_plantilla').text(d.plantilla); $('#dtl_wa_id').text(d.wa_message_id || '-');
             if (d.error_motivo) { $('#dtl_error_motivo').text(d.error_motivo); $('#dtl_error_panel').show(); } else { $('#dtl_error_panel').hide(); }
             var rows = '';
-            $.each(r.events, function(_, e){ rows += '<tr><td>'+e.fecha+'</td><td>'+e.evento+'</td><td>'+e.detalle+'</td><td>'+e.usuario+'</td></tr>'; });
+            $.each(r.events, function(_, e){ rows += '<tr><td>'+escHtml(e.fecha)+'</td><td>'+escHtml(e.evento)+'</td><td>'+escHtml(e.detalle)+'</td><td>'+escHtml(e.usuario)+'</td></tr>'; });
             $('#dtl_events').html(rows || '<tr><td colspan="4">Sin eventos</td></tr>');
             $('#modalDetail').modal('show');
         }, 'json');

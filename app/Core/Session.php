@@ -19,6 +19,8 @@ class Session
         $secure   = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
 
         @ini_set('session.gc_maxlifetime', (string)$lifetime);
+        @ini_set('session.use_strict_mode', '1');
+        @ini_set('session.use_only_cookies', '1');
 
         session_name($name);
         if (PHP_VERSION_ID >= 70300) {
@@ -35,6 +37,15 @@ class Session
         }
 
         session_start();
+
+        // Expiración por inactividad (además de la vida absoluta de la cookie)
+        $idle = (int)Env::get('SESSION_IDLE_TIMEOUT', 3600);
+        $now = time();
+        if ($idle > 0 && isset($_SESSION['_last_activity']) && ($now - (int)$_SESSION['_last_activity']) > $idle) {
+            $_SESSION = array();
+            session_regenerate_id(true);
+        }
+        $_SESSION['_last_activity'] = $now;
     }
 
     public static function get($key, $default = null)

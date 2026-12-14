@@ -230,11 +230,13 @@ $(function(){
         $.post('<?php echo View::url('/arca/emitir'); ?>', $(this).serialize(), function(r){
             $b.html('<i class="fa fa-check"></i> Autorizar en ARCA');
             if (r.ok) {
-                $('#fac_result').html('<div class="alert alert-success"><b>' + r.tipo + ' ' + r.numero + '</b><br>CAE: ' + r.cae + ' (Vto: ' + r.cae_vto + ')<br><a href="' + r.pdf_url + '" target="_blank" class="btn btn-xs btn-default" style="margin-top:6px;">Descargar PDF</a></div>').show();
-                setTimeout(function(){ location.reload(); }, 1800);
+                var adv = '';
+                $.each(r.advertencias || [], function(_, a){ adv += '<div class="alert alert-warning">' + escHtml(a) + '</div>'; });
+                $('#fac_result').html('<div class="alert alert-success"><b>' + escHtml(r.tipo) + ' ' + escHtml(r.numero) + '</b><br>CAE: ' + escHtml(r.cae) + ' (Vto: ' + escHtml(r.cae_vto) + ')<br><a href="' + escHtml(r.pdf_url) + '" target="_blank" class="btn btn-xs btn-default" style="margin-top:6px;">Descargar PDF</a></div>' + adv).show();
+                setTimeout(function(){ location.reload(); }, adv ? 6000 : 1800);
             } else {
                 $b.prop('disabled', false);
-                $('#fac_result').html('<div class="alert alert-danger">' + r.error + '</div>').show();
+                $('#fac_result').html('<div class="alert alert-danger">' + escHtml(r.error) + '</div>').show();
             }
         }, 'json').fail(function(){
             $b.prop('disabled', false).html('<i class="fa fa-check"></i> Autorizar en ARCA');

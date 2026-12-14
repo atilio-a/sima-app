@@ -210,9 +210,9 @@ $(function(){
         }, function(r){
             $b.prop('disabled', false);
             var html = r.ok
-                ? '<div class="alert alert-success"><b>Conectado:</b> ' + r.display_phone_number + ' (' + r.verified_name + ')</div>'
-                : '<div class="alert alert-danger">' + r.error + '</div>';
-            if (r.warning) html += '<div class="alert alert-warning">' + r.warning + '</div>';
+                ? '<div class="alert alert-success"><b>Conectado:</b> ' + escHtml(r.display_phone_number) + ' (' + escHtml(r.verified_name) + ')</div>'
+                : '<div class="alert alert-danger">' + escHtml(r.error) + '</div>';
+            if (r.warning) html += '<div class="alert alert-warning">' + escHtml(r.warning) + '</div>';
             $('#testConnResult').html(html).show();
         }, 'json').fail(function(){ $b.prop('disabled', false); });
     });
@@ -226,8 +226,8 @@ $(function(){
         }, function(r){
             $b.prop('disabled', false);
             $('#testSendResult').html(r.ok
-                ? '<div class="alert alert-success">' + r.mensaje + '</div>'
-                : '<div class="alert alert-danger">' + r.error + '</div>').show();
+                ? '<div class="alert alert-success">' + escHtml(r.mensaje) + '</div>'
+                : '<div class="alert alert-danger">' + escHtml(r.error) + '</div>').show();
         }, 'json').fail(function(){ $b.prop('disabled', false); });
     });
 });

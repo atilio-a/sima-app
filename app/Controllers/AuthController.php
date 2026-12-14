@@ -1,6 +1,7 @@
 <?php
 namespace App\Controllers;
 
+use App\Core\Audit;
 use App\Core\Auth;
 use App\Core\Session;
 use App\Core\View;
@@ -56,21 +57,15 @@ class AuthController
         }
 
         $user = Auth::user();
-        if (!Auth::attempt($user['username'] ?: $user['email'], $current)) {
+        if (!Auth::verifyPassword((int)$user['id'], $current)) {
+            Audit::log('auth.password_fail', 'user', (int)$user['id'], 'Contraseña actual incorrecta al intentar cambiarla');
             Session::flash('danger', 'La contraseña actual es incorrecta.');
             View::redirect('/perfil/password');
         }
 
-        UserModel::update((int)$user['id'], array(
-            'name'      => $user['name'],
-            'lastname'  => $user['lastname'],
-            'username'  => $user['username'],
-            'email'     => $user['email'],
-            'is_active' => $user['is_active'],
-            'is_admin'  => $user['is_admin'],
-            'modulo'    => $user['modulo'],
-            'password'  => $newPass,
-        ), UserModel::getRoleIds((int)$user['id']), Auth::id());
+        UserModel::setPassword((int)$user['id'], $newPass);
+        Session::regenerate();
+        Audit::log('auth.password_change', 'user', (int)$user['id'], 'Cambio de contraseña propio');
 
         Session::flash('success', 'Contraseña actualizada correctamente.');
         View::redirect('/');

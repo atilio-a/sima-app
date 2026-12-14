@@ -353,7 +353,11 @@ class WhatsAppController
                 exit;
             }
         } else {
-            $firmaOk = true;
+            // Sin app_secret no hay forma de autenticar a Meta: no procesar eventos anónimos
+            ConfigService::logWebhook($rawBody, false);
+            http_response_code(403);
+            echo 'Webhook deshabilitado: configure el App Secret';
+            exit;
         }
 
         ConfigService::logWebhook($rawBody, $firmaOk);

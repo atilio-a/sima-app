@@ -3,6 +3,7 @@ namespace App\Controllers;
 
 use App\Core\Audit;
 use App\Core\Auth;
+use App\Core\Database;
 use App\Core\Session;
 use App\Core\View;
 use App\Models\RoleModel;
@@ -39,6 +40,11 @@ class UserController
         }
         if (UserModel::usernameExists($data['username'])) {
             Session::flash('danger', 'El nombre de usuario ya existe.');
+            View::redirect('/usuarios/nuevo');
+        }
+        $error = $this->validate($data, true) ?: $this->authorizeAssignment($roleIds, $data['is_admin']);
+        if ($error !== null) {
+            Session::flash('danger', $error);
             View::redirect('/usuarios/nuevo');
         }
 
@@ -86,12 +92,117 @@ class UserController
             Session::flash('danger', 'El nombre de usuario ya está en uso.');
             View::redirect('/usuarios/editar?id=' . $id);
         }
+        $error = $this->validate($data, false)
+            ?: $this->authorizeTarget($id)
+            ?: $this->authorizeAssignment($roleIds, $data['is_admin'], (int)$userItem['is_admin'])
+            ?: $this->protectAdmins($id, $userItem, $data, $roleIds);
+        if ($error !== null) {
+            Session::flash('danger', $error);
+            View::redirect('/usuarios/editar?id=' . $id);
+        }
 
         UserModel::update($id, $data, $roleIds, Auth::id());
         Audit::log('user.update', 'user', $id, 'Usuario actualizado: ' . $data['username']);
 
         Session::flash('success', 'Usuario actualizado correctamente.');
         View::redirect('/usuarios');
+    }
+
+    /**
+     * Validación de formato de los datos del formulario.
+     */
+    private function validate(array $data, $isNew)
+    {
+        if (($isNew || $data['password'] !== '') && strlen($data['password']) < 6) {
+            return 'La contraseña debe tener al menos 6 caracteres.';
+        }
+        if ($data['email'] !== '' && filter_var($data['email'], FILTER_VALIDATE_EMAIL) === false) {
+            return 'El email no tiene un formato válido.';
+        }
+        if (!in_array($data['is_admin'], array(0, 1, 2, 3, 4, 10), true)) {
+            return 'Rol legado inválido.';
+        }
+        if (!in_array($data['modulo'], array(1, 7, 8), true)) {
+            return 'Área inválida.';
+        }
+        return null;
+    }
+
+    /**
+     * Devuelve true si el usuario autenticado posee todas las claves de permiso dadas.
+     */
+    private function actorHolds(array $permissionKeys)
+    {
+        foreach ($permissionKeys as $k) {
+            if (!Auth::can($k)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * No se puede editar a un usuario con permisos que el actor no posee
+     * (evita, por ejemplo, cambiar la contraseña de un administrador).
+     */
+    private function authorizeTarget($targetId)
+    {
+        $targetPerms = RoleModel::getPermissionKeysForRoles(UserModel::getRoleIds($targetId));
+        if (!$this->actorHolds($targetPerms)) {
+            return 'No puede modificar a un usuario con más privilegios que usted.';
+        }
+        return null;
+    }
+
+    /**
+     * No se pueden asignar roles con permisos que el actor no posee,
+     * ni otorgar el rol legado de superadministrador (10) sin tener todos los permisos.
+     */
+    private function authorizeAssignment(array $roleIds, $isAdmin, $previousIsAdmin = null)
+    {
+        if (!$this->actorHolds(RoleModel::getPermissionKeysForRoles($roleIds))) {
+            return 'No puede asignar roles con permisos que usted no posee.';
+        }
+        if ((int)$isAdmin === 10 && (int)$previousIsAdmin !== 10) {
+            $all = RoleModel::permissionKeysByIds(RoleModel::allPermissionIds());
+            if (!$this->actorHolds($all)) {
+                return 'Solo un administrador con todos los permisos puede otorgar el rol legado 10 - Administrador.';
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Impide auto-desactivarse, auto-modificar roles y dejar el sistema sin administradores activos.
+     */
+    private function protectAdmins($id, array $userItem, array $data, array $roleIds)
+    {
+        $newRoleIds = array_values(array_unique(array_filter(array_map('intval', $roleIds))));
+        $oldRoleIds = UserModel::getRoleIds($id);
+        sort($newRoleIds);
+        sort($oldRoleIds);
+
+        if ($id === (int)Auth::id()) {
+            if (empty($data['is_active'])) {
+                return 'No puede desactivar su propio usuario.';
+            }
+            if ($newRoleIds !== $oldRoleIds) {
+                return 'No puede modificar sus propios roles. Pídaselo a otro administrador.';
+            }
+            if ((int)$data['is_admin'] !== (int)$userItem['is_admin']) {
+                return 'No puede modificar su propio rol legado.';
+            }
+        }
+
+        $adminRole = Database::fetchOne("SELECT id FROM sys_roles WHERE slug = 'admin' LIMIT 1");
+        if ($adminRole) {
+            $wasAdmin = in_array((int)$adminRole['id'], $oldRoleIds, true) && (int)$userItem['is_active'] === 1;
+            $staysAdmin = in_array((int)$adminRole['id'], $newRoleIds, true) && !empty($data['is_active']);
+            if ($wasAdmin && !$staysAdmin && UserModel::countActiveAdmins($id) === 0) {
+                return 'No se puede quitar el rol Administrador ni desactivar al último administrador activo.';
+            }
+        }
+        return null;
     }
 
     private function extractFormData()

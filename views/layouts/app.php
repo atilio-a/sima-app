@@ -115,7 +115,12 @@ $currentUri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
                     <ul class="dropdown-menu">
                         <li><a href="<?php echo View::url('/perfil/password'); ?>"><i class="fa fa-lock"></i> Cambiar Contraseña</a></li>
                         <li class="divider"></li>
-                        <li><a href="<?php echo View::url('/logout'); ?>"><i class="fa fa-sign-out"></i> Cerrar Sesión</a></li>
+                        <li>
+                            <form method="post" action="<?php echo View::url('/logout'); ?>" style="margin:0">
+                                <?php echo \App\Core\Csrf::input(); ?>
+                                <button type="submit" class="btn btn-link" style="display:block;width:100%;text-align:left;padding:3px 20px;color:#333;white-space:nowrap"><i class="fa fa-sign-out"></i> Cerrar Sesión</button>
+                            </form>
+                        </li>
                     </ul>
                 </li>
             </ul>
@@ -135,6 +140,14 @@ $currentUri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
     <?php echo $content; ?>
 </div>
 
+<script>
+// Escapa texto antes de insertarlo con .html() (previene XSS con datos de pacientes o de APIs externas)
+function escHtml(v) {
+    return String(v === null || v === undefined ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+</script>
 <script>
 // Enviar token CSRF automáticamente en peticiones jQuery AJAX
 if (window.jQuery) {
